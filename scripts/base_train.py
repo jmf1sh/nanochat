@@ -25,7 +25,8 @@ import wandb
 import torch
 import torch.distributed as dist
 
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.architectures import DEFAULT_ARCHITECTURE, build_model_meta
+from nanochat.model_layers import Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
@@ -83,7 +84,14 @@ add_research_args(parser)
 parser.add_argument("--seed", type=int, default=42, help="model initialization seed")
 
 
-def train(args, device_type, tracking):
+def train(args, device_type, tracking, experiment=None):
+    family = experiment.family if experiment else DEFAULT_ARCHITECTURE
+    optimizer_config = experiment.config["optimizer"] if experiment else {"family": "muon_adamw"}
+    optimizer_family = optimizer_config["family"]
+    compile_model = experiment.config["training"]["compile"] if experiment else True
+    tracking.params(architecture_family=family, optimizer_family=optimizer_family, compile_model=compile_model)
+    tracking.details["architecture"] = family
+    tracking.details["optimizer"] = optimizer_family
     # -----------------------------------------------------------------------------
     # Compute init and wandb logging
 
@@ -109,22 +117,23 @@ def train(args, device_type, tracking):
     use_dummy_wandb = args.run == "dummy" or not master_process
     wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
-    # Flash Attention status
-    from nanochat.flash_attention import USE_FA3
-    using_fa3 = USE_FA3
-    if using_fa3:
-        print0("✓ Using Flash Attention 3: efficient, new and awesome.")
-    else:
-        print0("!" * 80)
-        if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
-            print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
+    if family == DEFAULT_ARCHITECTURE:
+        # Flash Attention status
+        from nanochat.flash_attention import USE_FA3
+        using_fa3 = USE_FA3
+        if using_fa3:
+            print0("✓ Using Flash Attention 3: efficient, new and awesome.")
         else:
-            print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
-        print0("WARNING: Training will be less efficient without FA3")
-        if args.window_pattern != "L":
-            print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
-            print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
-        print0("!" * 80)
+            print0("!" * 80)
+            if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
+                print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
+            else:
+                print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
+            print0("WARNING: Training will be less efficient without FA3")
+            if args.window_pattern != "L":
+                print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
+                print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
+            print0("!" * 80)
 
     # -----------------------------------------------------------------------------
     # Tokenizer will be useful for evaluation and also we need the vocab size to init the model
@@ -136,24 +145,24 @@ def train(args, device_type, tracking):
     # -----------------------------------------------------------------------------
     # Initialize the Model
 
-    def build_model_meta(depth):
-        """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
+    def legacy_model_params(depth):
+        """Resolve the original depth and aspect-ratio CLI into GPT dimensions."""
         # Model dim is nudged up to nearest multiple of head_dim for clean division
         # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
         base_dim = depth * args.aspect_ratio
         model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
         num_heads = model_dim // args.head_dim
-        config = GPTConfig(
+        return dict(
             sequence_len=args.max_seq_len, vocab_size=vocab_size,
             n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
             window_pattern=args.window_pattern,
         )
-        with torch.device("meta"):
-            model_meta = GPT(config)
-        return model_meta
 
     # Build the model, move to device, init the weights
-    model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
+    model_params = experiment.model_params if experiment else legacy_model_params(args.depth)
+    if model_params["vocab_size"] != vocab_size:
+        raise ValueError(f"Configured vocabulary {model_params['vocab_size']} does not match tokenizer ({vocab_size})")
+    model = build_model_meta(family, model_params)
     model_config = model.config
     model_config_kwargs = asdict(model_config)
     print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
@@ -167,10 +176,16 @@ def train(args, device_type, tracking):
     if tracking.run_id:
         tracking.details["checkpoint"] = output_dirname
         tracking.artifact("training-data.json", {"shards": list_parquet_files()})
+    if experiment and master_process:
+        os.makedirs(checkpoint_dir, exist_ok=False)
     resuming = args.resume_from_step != -1
     if resuming:
         print0(f"Resuming optimization from step {args.resume_from_step}")
         model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+        if meta_data.get("architecture_family", DEFAULT_ARCHITECTURE) != family:
+            raise ValueError("The checkpoint architecture does not match the training architecture")
+        if meta_data.get("optimizer_family", "muon_adamw") != optimizer_family:
+            raise ValueError("The checkpoint optimizer does not match the training optimizer")
         if meta_data.get("mlflow_run_id"):
             tracking.details["resumed from MLflow run"] = meta_data["mlflow_run_id"]
         model.load_state_dict(model_data, strict=True, assign=True)
@@ -258,7 +273,8 @@ def train(args, device_type, tracking):
     # Compile the model
 
     orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-    model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+    if compile_model:
+        model = torch.compile(model, dynamic=False)
 
     # -----------------------------------------------------------------------------
     # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -275,60 +291,69 @@ def train(args, device_type, tracking):
     # 1) Use scaling laws to determine the optimal training horizon in tokens
     # The compute-optimal models satisfy the Tokens:Params ratio of --target-param-data-ratio (derived experimentally via scaling laws analysis).
     # We've already initialized the model so we have Params. Optimal Tokens is now simply target-param-data-ratio * Params
-    def get_scaling_params(m):
+    def get_scaling_params(counts):
         # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
-        params_counts = m.num_scaling_params()
-        scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
-        return scaling_params
-    num_scaling_params = get_scaling_params(model)
+        return counts["total"] - counts["wte"] - counts.get("value_embeds", 0) - counts.get("scalars", 0)
+    num_scaling_params = get_scaling_params(param_counts)
     target_tokens = int(args.target_param_data_ratio * num_scaling_params) # optimal tokens for the model we are about to train
 
-    # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-    d12_ref = build_model_meta(12) # creates the model on meta device
-    D_REF = args.target_param_data_ratio * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
-    B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
+    if optimizer_family == "muon_adamw":
+        # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
+        d12_ref = build_model_meta(DEFAULT_ARCHITECTURE, legacy_model_params(12)) # creates the model on meta device
+        D_REF = args.target_param_data_ratio * get_scaling_params(d12_ref.num_scaling_params()) # compute-optimal d12 training horizon in tokens (measured empirically)
+        B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
-    # 2) Now that we have the token horizon, we can calculate the optimal batch size
-    # We follow the Power Lines paper (Bopt ∝ D^0.383), ref: https://arxiv.org/abs/2505.13738
-    # The optimal batch size grows as approximately D^0.383, so e.g. if D doubles from d12 to d24, B should grow by 2^0.383 ≈ 1.3x.
-    total_batch_size = args.total_batch_size # user-provided override is possible
-    if total_batch_size == -1:
-        batch_size_ratio = target_tokens / D_REF
-        predicted_batch_size = B_REF * batch_size_ratio ** 0.383
-        total_batch_size = 2 ** round(math.log2(predicted_batch_size)) # clamp to nearest power of 2 for efficiency
-        print0(f"Auto-computed optimal batch size: {total_batch_size:,} tokens")
+        # 2) Now that we have the token horizon, we can calculate the optimal batch size
+        # We follow the Power Lines paper (Bopt ∝ D^0.383), ref: https://arxiv.org/abs/2505.13738
+        # The optimal batch size grows as approximately D^0.383, so e.g. if D doubles from d12 to d24, B should grow by 2^0.383 ≈ 1.3x.
+        total_batch_size = args.total_batch_size # user-provided override is possible
+        if total_batch_size == -1:
+            batch_size_ratio = target_tokens / D_REF
+            predicted_batch_size = B_REF * batch_size_ratio ** 0.383
+            total_batch_size = 2 ** round(math.log2(predicted_batch_size)) # clamp to nearest power of 2 for efficiency
+            print0(f"Auto-computed optimal batch size: {total_batch_size:,} tokens")
 
-    # 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
-    batch_lr_scale = 1.0
-    batch_ratio = total_batch_size / B_REF # B/B_ref
-    if batch_ratio != 1.0:
-        # SGD: linear scaling with batch size is standard (not used in nanochat)
-        # AdamW: sqrt scaling is standard: η ∝ √(B/B_ref)
-        # Muon: we will use the same scaling for Muon as for AdamW: η ∝ √(B/B_ref) (not studied carefully, assumption!)
-        batch_lr_scale = batch_ratio ** 0.5 # η ∝ √(B/B_ref)
-        print0(f"Scaling LRs by {batch_lr_scale:.4f} for batch size {total_batch_size:,} (reference: {B_REF:,})")
+        # 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
+        batch_lr_scale = 1.0
+        batch_ratio = total_batch_size / B_REF # B/B_ref
+        if batch_ratio != 1.0:
+            # SGD: linear scaling with batch size is standard (not used in nanochat)
+            # AdamW: sqrt scaling is standard: η ∝ √(B/B_ref)
+            # Muon: we will use the same scaling for Muon as for AdamW: η ∝ √(B/B_ref) (not studied carefully, assumption!)
+            batch_lr_scale = batch_ratio ** 0.5 # η ∝ √(B/B_ref)
+            print0(f"Scaling LRs by {batch_lr_scale:.4f} for batch size {total_batch_size:,} (reference: {B_REF:,})")
 
-    # 4) Knowing the batch size and the token horizon, we can now calculate the appropriate weight decay scaling
-    # We adopt the T_epoch framework from https://arxiv.org/abs/2405.13698
-    # Central idea of the paper is that T_epoch = B/(η·λ·D) should remain constant.
-    # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
-    # λ = λ_ref · √(B/B_ref) · (D_ref/D)
-    # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
-    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
-    if weight_decay_scaled != args.weight_decay:
-        print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
+        # 4) Knowing the batch size and the token horizon, we can now calculate the appropriate weight decay scaling
+        # We adopt the T_epoch framework from https://arxiv.org/abs/2405.13698
+        # Central idea of the paper is that T_epoch = B/(η·λ·D) should remain constant.
+        # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
+        # λ = λ_ref · √(B/B_ref) · (D_ref/D)
+        # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
+        weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+        if weight_decay_scaled != args.weight_decay:
+            print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {model_config.n_layer}")
 
-    # -----------------------------------------------------------------------------
-    # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
-    optimizer = model.setup_optimizer(
-        # AdamW hyperparameters
-        unembedding_lr=args.unembedding_lr * batch_lr_scale,
-        embedding_lr=args.embedding_lr * batch_lr_scale,
-        scalar_lr=args.scalar_lr * batch_lr_scale,
-        # Muon hyperparameters
-        matrix_lr=args.matrix_lr * batch_lr_scale,
-        weight_decay=weight_decay_scaled,
-    )
+        # -----------------------------------------------------------------------------
+        # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
+        optimizer = model.setup_optimizer(
+            # AdamW hyperparameters
+            unembedding_lr=args.unembedding_lr * batch_lr_scale,
+            embedding_lr=args.embedding_lr * batch_lr_scale,
+            scalar_lr=args.scalar_lr * batch_lr_scale,
+            # Muon hyperparameters
+            matrix_lr=args.matrix_lr * batch_lr_scale,
+            weight_decay=weight_decay_scaled,
+        )
+
+    else:
+        total_batch_size = args.total_batch_size
+        options = {key: value for key, value in optimizer_config.items() if key != "family"}
+        options["betas"] = tuple(options["betas"])
+        optimizer = torch.optim.AdamW(orig_model.parameters(), **options)
+        for group in optimizer.param_groups:
+            group["initial_lr"] = group["lr"]
+        if is_ddp_initialized():
+            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[ddp_local_rank])
 
     if resuming:
         optimizer.load_state_dict(optimizer_data)
@@ -336,9 +361,11 @@ def train(args, device_type, tracking):
 
     # -----------------------------------------------------------------------------
     # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
-    scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
+    scaler = torch.amp.GradScaler(device_type) if COMPUTE_DTYPE == torch.float16 else None
     if scaler is not None:
-        print0("GradScaler enabled for fp16 training")
+        if resuming and meta_data.get("grad_scaler") is not None:
+            scaler.load_state_dict(meta_data["grad_scaler"])
+        print0(f"GradScaler enabled for fp16 training on {device_type}")
 
     # -----------------------------------------------------------------------------
     # Initialize the DataLoaders for train/val
@@ -430,6 +457,13 @@ def train(args, device_type, tracking):
     tracking.params(resolved_iterations=num_iterations, resolved_total_batch_size=total_batch_size,
                     gradient_accumulation_steps=grad_accum_steps, parameter_count=num_params)
     tracking.artifact("model-config.json", model_config_kwargs)
+    if experiment and tracking.run_id:
+        tracking.params(**{f"model.{name}": value for name, value in model_config_kwargs.items()})
+        optimizer_groups = [
+            {name: value for name, value in group.items() if name != "params"}
+            for group in optimizer.param_groups
+        ]
+        tracking.artifact("optimizer-config.json", {"family": optimizer_family, "param_groups": optimizer_groups})
 
     # Go!
     while True:
@@ -503,9 +537,13 @@ def train(args, device_type, tracking):
                 optimizer.state_dict(), # optimizer state
                 { # metadata saved as json
                     **({"mlflow_run_id": tracking.run_id} if tracking.run_id else {}),
+                    **({"grad_scaler": scaler.state_dict()} if scaler is not None else {}),
                     "step": step,
                     "val_bpb": val_bpb, # loss at last step
                     "model_config": model_config_kwargs,
+                    "architecture_family": family,
+                    "optimizer_family": optimizer_family,
+                    **({"experiment": experiment.metadata} if experiment else {}),
                     "user_config": user_config, # inputs to the training script
                     "device_batch_size": args.device_batch_size,
                     "max_seq_len": args.max_seq_len,
@@ -542,11 +580,12 @@ def train(args, device_type, tracking):
             x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         # step the optimizer
         lrm = get_lr_multiplier(step)
-        muon_momentum = get_muon_momentum(step)
-        muon_weight_decay = get_weight_decay(step)
+        if optimizer_family == "muon_adamw":
+            muon_momentum = get_muon_momentum(step)
+            muon_weight_decay = get_weight_decay(step)
         for group in optimizer.param_groups:
             group["lr"] = group["initial_lr"] * lrm
-            if group['kind'] == 'muon':
+            if group.get('kind') == 'muon':
                 group["momentum"] = muon_momentum
                 group["weight_decay"] = muon_weight_decay
         if scaler is not None:
@@ -609,6 +648,8 @@ def train(args, device_type, tracking):
                            training_seconds_excluding_warmup=total_training_time)
             if device_type == "mps":
                 metrics["mps_driver_allocated_bytes"] = torch.mps.driver_allocated_memory()
+            if scaler is not None:
+                metrics["grad_scale"] = scaler.get_scale()
             tracking.metrics(step + 1, **metrics)
 
         # state update
@@ -637,14 +678,16 @@ def train(args, device_type, tracking):
     wandb_run.finish()
 
 
-def main():
-    args = parser.parse_args()
+def main(argv=None, experiment=None):
+    args = parser.parse_args(argv)
     if args.core_metric_max_per_task <= 0:
         args.core_metric_max_per_task = -1
     device_type = args.device_type or autodetect_device_type()
     try:
         with tracked_run(args, "train", device_type) as tracking:
-            train(args, device_type, tracking)
+            if experiment:
+                experiment.track(tracking)
+            train(args, device_type, tracking, experiment)
     finally:
         compute_cleanup()
 

@@ -17,6 +17,8 @@ The research target is a base checkpoint trained on modest consumer hardware tha
 4. Use validation BPB and fixed-sample CORE to screen variants. Compare BPB on the same held-out data. Run the full CORE suite on a checkpoint selected by the planned criteria before making a threshold claim. The decision uses the unrounded full score. Record the evaluation device and any protocol changes.
 5. Record every attempt in the [research log](../log.md), including crashes, cancellations, inconclusive results, and scores below threshold. Use `unavailable` when a score was never measured. Link to the hypothesis and record the training and evaluation MLflow run IDs. Include an interpretation and the next decision.
 
+See [loss calibration](loss-calibration.md) for the units and reductions behind the training and validation curves. At equal parameter count, distinguish measured throughput from estimated FLOPs per token and optimizer cost.
+
 ## Evidence
 
 A tracked run writes configuration, metrics, status, and an `attempt.md` artifact to local MLflow. CORE evaluation also saves per-task raw and chance-normalized results to JSON. The wiki carries forward scores and findings so the research record survives changes to the local database. Keep unique checkpoint tags and copy the step and run IDs into the log. Checkpoints stay in the nanochat data directory and can be large.

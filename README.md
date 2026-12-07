@@ -4,6 +4,30 @@
 
 This fork investigates whether training on modest consumer hardware can exceed GPT-2's **0.256525** DCLM CORE score. The [research wiki](wiki/index.md) holds hypotheses and evaluation criteria. The [research log](wiki/log.md) records each attempt, including failures and inconclusive results.
 
+### Run a versioned architecture experiment
+
+The example pair uses the [dense GPT](experiments/dense-gpt-pilot.yaml) and a [causal CNN](experiments/causal-cnn-pilot.yaml) with the same data, AdamW settings, and token budget. The CNN stacks left-padded 1D convolutions over token embeddings, with optional tokenwise MLPs. Both use the base trainer and the same BPB and CORE evaluator.
+
+```bash
+uv sync --locked --extra cpu --extra research
+source .venv/bin/activate
+export NANOCHAT_BASE_DIR="$PWD/dev-ignore/architecture-data"
+export MLFLOW_DISABLE_TELEMETRY=1
+python -m nanochat.dataset -n 1
+python -m scripts.tok_train --max-chars 30000000
+
+python -m scripts.experiment experiments/dense-gpt-pilot.yaml
+python -m scripts.experiment experiments/dense-gpt-pilot.yaml --stage eval
+python -m scripts.experiment experiments/causal-cnn-pilot.yaml
+python -m scripts.experiment experiments/causal-cnn-pilot.yaml --stage eval
+```
+
+To repeat a configuration, pass a fresh `--attempt` tag to both stages. The runner verifies the local shard and tokenizer SHA-256 fingerprints. For a new data preparation, generate a manifest with `python -m scripts.experiment --fingerprint` and put it in a new config. Each run logs the exact YAML and its hash in MLflow. The checkpoint records the family and resolved dimensions so evaluation rebuilds the same architecture.
+
+Use `architecture.params.normalization` to select `rmsnorm`, `layernorm`, or `none` for the residual stream. The dense model also accepts separate query and KV head counts and a window pattern. The CNN accepts kernel width and an `mlp_ratio` of zero to disable its MLPs. AdamW is available for both models and the original Muon/AdamW optimizer remains available for GPT. Use `evaluation.max_per_task: -1` in a new config for a full CORE run, or evaluate an existing checkpoint directly with the command below. Record the Git revision alongside the config and run IDs for reruns. Hardware and kernel differences can affect numerical results.
+
+To add another family, register its config and model classes in [the architecture registry](nanochat/architectures.py). The [CNN](nanochat/causal_cnn.py) shows the base model interface for initialization, parameter and FLOP counts, logits, and next-token loss. Generation can use the shared uncached path.
+
 ### Train and track on Apple Silicon
 
 ```bash
@@ -169,7 +193,7 @@ nanochat does not use `torch.amp.autocast`. Instead, precision is managed explic
 |----------|--------------|-----|
 | CUDA SM 80+ (A100, H100, ...) | `bfloat16` | Native bf16 tensor cores |
 | CUDA SM < 80 (V100, T4, ...) | `float32` | No bf16; fp16 available via `NANOCHAT_DTYPE=float16` (uses GradScaler) |
-| CPU / MPS | `float32` | Safe default. On recent macOS, MPS also runs `NANOCHAT_DTYPE=bfloat16` fine (~25% less memory, similar speed) |
+| CPU / MPS | `float32` | On Apple Silicon, opt into BF16 or FP16 for base training with `NANOCHAT_DTYPE` |
 
 You can override the default with the `NANOCHAT_DTYPE` environment variable:
 
@@ -178,9 +202,11 @@ NANOCHAT_DTYPE=float32 python -m scripts.chat_cli -p "hello"   # force fp32
 NANOCHAT_DTYPE=bfloat16 torchrun --nproc_per_node=8 -m scripts.base_train  # force bf16
 ```
 
+For the Apple Silicon training recipe above, prefix the full base-training command with `NANOCHAT_DTYPE=bfloat16` or `NANOCHAT_DTYPE=float16`. Use a unique model tag and MLflow run name for each precision.
+
 How it works: model weights are stored in fp32 (for optimizer precision), but our custom `Linear` layer casts them to `COMPUTE_DTYPE` during the forward pass. Embeddings are stored directly in `COMPUTE_DTYPE` to save memory. This gives us the same mixed-precision benefit as autocast but with full explicit control over what runs in which precision.
 
-Note: `float16` training automatically enables a `GradScaler` in `base_train.py` to prevent gradient underflow. SFT supports this too but RL currently does not. Inference in fp16 works fine everywhere.
+For FP16 base training, the gradient scaler runs on the training device. Its state is saved with the checkpoint and restored on resume. Use the same `NANOCHAT_DTYPE` when resuming a training run. See the [research log](wiki/log.md) for the MPS timing and memory measurements.
 
 ## Guides
 

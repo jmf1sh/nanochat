@@ -48,6 +48,10 @@ class ResearchRun:
         if self.run_id:
             self.client.log_dict(self.run_id, data, path)
 
+    def text(self, path, data):
+        if self.run_id:
+            self.client.log_text(self.run_id, data, path)
+
     def core(self, results, max_per_task, step):
         score = results["core_metric"]
         if not math.isfinite(score):

@@ -1,0 +1,49 @@
+version: 1
+id: causal-cnn-pilot
+hypothesis: architecture-baselines
+architecture:
+  family: causal_cnn
+  params:
+    sequence_len: 512
+    vocab_size: 32768
+    n_layer: 6
+    n_embd: 384
+    normalization: rmsnorm
+    kernel_size: 3
+    mlp_ratio: 0
+optimizer:
+  family: adamw
+  lr: 0.001
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+training:
+  device_type: mps
+  dtype: float32
+  compile: false
+  seed: 42
+  device_batch_size: 1
+  total_batch_size: 2048
+  num_iterations: 12
+  warmup_steps: 3
+  warmdown_ratio: 0.5
+  final_lr_frac: 0.1
+  eval_every: 12
+  eval_tokens: 4096
+  sample_every: -1
+  save_every: -1
+evaluation:
+  modes:
+  - core
+  - bpb
+  max_per_task: 1
+  device_batch_size: 1
+  split_tokens: 4096
+data:
+  files:
+    base_data_climbmix/shard_00000.parquet: 054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b
+    base_data_climbmix/shard_06542.parquet: 769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94
+    tokenizer/tokenizer.pkl: d41a7538fdf37473a5c21f0e5d8c5566e54951ec3944c07f219a30f264de47ff
+    tokenizer/token_bytes.pt: bb24e5f60665c8b6fcb3664fb8297e930fdfc89390bcb68a5d7fd70d8a38dfdd

@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
+from nanochat.model_layers import Linear, activation_norm, norm
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
@@ -37,17 +38,19 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (quarter context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    normalization: str = "rmsnorm"
 
-
-def norm(x):
-    return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
-
-class Linear(nn.Linear):
-    """nn.Linear that casts weights to match input dtype in forward.
-    Replaces autocast: master weights stay fp32 for optimizer precision,
-    but matmuls run in the activation dtype (typically bf16 from embeddings)."""
-    def forward(self, x):
-        return F.linear(x, self.weight.to(dtype=x.dtype))
+    def __post_init__(self):
+        for name in ("sequence_len", "vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.n_embd < 24 or self.n_embd % (2 * self.n_head) or self.n_head % self.n_kv_head:
+            raise ValueError("GPT requires width >= 24, even head dimensions, and query heads divisible by KV heads")
+        if self.normalization not in {"rmsnorm", "layernorm", "none"}:
+            raise ValueError("normalization must be rmsnorm, layernorm, or none")
+        if not isinstance(self.window_pattern, str) or not self.window_pattern or set(self.window_pattern.upper()) - {"L", "S"}:
+            raise ValueError("window_pattern must be a nonempty pattern of L and S")
 
 
 def has_ve(layer_idx, n_layer):
@@ -146,10 +149,11 @@ class Block(nn.Module):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
         self.mlp = MLP(config)
+        self.normalization = config.normalization
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        x = x + self.mlp(norm(x))
+        x = x + self.attn(activation_norm(x, self.normalization), ve, cos_sin, window_size, kv_cache)
+        x = x + self.mlp(activation_norm(x, self.normalization))
         return x
 
 
@@ -470,7 +474,7 @@ class GPT(nn.Module):
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
-        x = norm(x)
+        x = activation_norm(x, self.config.normalization)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
         if kv_cache is None:
@@ -505,7 +509,7 @@ class GPT(nn.Module):
         # Subtract mid-layer residual to remove low-level features before logit projection
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
-        x = norm(x)
+        x = activation_norm(x, self.config.normalization)
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]

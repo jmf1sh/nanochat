@@ -36,6 +36,7 @@ from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.research import add_research_args, tracked_run
+from nanochat.architectures import DEFAULT_ARCHITECTURE
 
 # -----------------------------------------------------------------------------
 # CORE evaluation
@@ -123,7 +124,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 # -----------------------------------------------------------------------------
 # Main
 
-def main():
+def main(argv=None, experiment=None):
     parser = argparse.ArgumentParser(description="Base model evaluation")
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
@@ -133,7 +134,7 @@ def main():
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
     parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
     add_research_args(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.mlflow_run and not args.model_tag:
         parser.error("--mlflow-run requires --model-tag to identify the checkpoint")
     if args.max_per_task <= 0:
@@ -150,15 +151,22 @@ def main():
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
     try:
         with tracked_run(args, "eval", device_type) as tracking:
-            run_evaluation(args, eval_modes, device_type, tracking)
+            if experiment:
+                experiment.track(tracking)
+            run_evaluation(args, eval_modes, device_type, tracking, experiment)
     finally:
         compute_cleanup()
 
 
-def run_evaluation(args, eval_modes, device_type, tracking):
+def run_evaluation(args, eval_modes, device_type, tracking, experiment=None):
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
+    if experiment and (meta.get("experiment") or {}).get("sha256") != experiment.digest:
+        raise ValueError("The checkpoint was trained with a different experiment config")
+    family = meta.get("architecture_family", DEFAULT_ARCHITECTURE)
+    tracking.params(architecture_family=family)
+    tracking.details["architecture"] = family
     sequence_len = meta["model_config"]["sequence_len"]
     token_bytes = get_token_bytes(device=device)
     model_name = f"base_model (step {meta['step']})"
