@@ -1,0 +1,48 @@
+version: 1
+id: causal-cnn-672k-vocab-2k-10min
+hypothesis: sparse-attention-throughput
+architecture:
+  family: causal_cnn
+  params:
+    sequence_len: 512
+    vocab_size: 2048
+    n_layer: 3
+    n_embd: 128
+    kernel_size: 3
+    mlp_ratio: 0
+    normalization: rmsnorm
+optimizer:
+  family: adamw
+  lr: 0.001
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+training:
+  device_type: mps
+  dtype: float32
+  compile: false
+  seed: 42
+  device_batch_size: 2
+  total_batch_size: 4096
+  num_iterations: 26000
+  warmup_steps: 250
+  warmdown_ratio: 0.2
+  final_lr_frac: 0.1
+  eval_every: 500
+  eval_tokens: 262144
+  sample_every: -1
+  save_every: 6500
+evaluation:
+  modes:
+  - bpb
+  max_per_task: 1
+  device_batch_size: 1
+  split_tokens: 8192
+data:
+  files:
+    base_data_climbmix/shard_00000.parquet: 054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b
+    base_data_climbmix/shard_06542.parquet: 769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94
+    tokenizer/tokenizer.pkl: 394a9e266dbee7829bb1f9941e08e817c3b0909f12fbc3ca015b7e4c14a21c3d
+    tokenizer/token_bytes.pt: 7119c8843242f39fc7dec254cad6d62553261fc182391e2823c103e6be2c24c8

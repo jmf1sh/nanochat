@@ -353,7 +353,9 @@ def train(args, device_type, tracking, experiment=None):
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
         if is_ddp_initialized():
-            model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[ddp_local_rank])
+            model = torch.nn.parallel.DistributedDataParallel(
+                model, device_ids=[ddp_local_rank], find_unused_parameters=family == "sparse_moe",
+            )
 
     if resuming:
         optimizer.load_state_dict(optimizer_data)

@@ -19,6 +19,7 @@ class CausalCNNConfig:
     kernel_size: int = 3
     mlp_ratio: int = 0
     normalization: str = "rmsnorm"
+    dilations: tuple[int, ...] | None = None
 
     def __post_init__(self):
         for name in ("sequence_len", "vocab_size", "n_layer", "n_embd", "kernel_size"):
@@ -29,14 +30,24 @@ class CausalCNNConfig:
             raise ValueError("mlp_ratio must be a nonnegative integer")
         if self.normalization not in {"rmsnorm", "layernorm", "none"}:
             raise ValueError("normalization must be rmsnorm, layernorm, or none")
+        if self.dilations is not None:
+            if (not isinstance(self.dilations, (list, tuple)) or len(self.dilations) != self.n_layer
+                    or any(type(dilation) is not int or dilation < 1 for dilation in self.dilations)):
+                raise ValueError("dilations must contain one positive integer per layer")
+            self.dilations = tuple(self.dilations)
+
+    @property
+    def receptive_field(self):
+        dilation_sum = self.n_layer if self.dilations is None else sum(self.dilations)
+        return 1 + (self.kernel_size - 1) * dilation_sum
 
 
 class CausalConvBlock(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, dilation=1):
         super().__init__()
         width = config.n_embd
-        self.conv = nn.Conv1d(width, width, config.kernel_size, bias=False)
-        self.kernel_size = config.kernel_size
+        self.conv = nn.Conv1d(width, width, config.kernel_size, dilation=dilation, bias=False)
+        self.left_padding = (config.kernel_size - 1) * dilation
         self.normalization = config.normalization
         hidden = width * config.mlp_ratio
         self.mlp = nn.Sequential(
@@ -45,8 +56,8 @@ class CausalConvBlock(nn.Module):
 
     def forward(self, x):
         channels = activation_norm(x, self.normalization).transpose(1, 2)
-        channels = F.pad(channels, (self.kernel_size - 1, 0))
-        conv = F.conv1d(channels, self.conv.weight.to(dtype=x.dtype))
+        channels = F.pad(channels, (self.left_padding, 0))
+        conv = F.conv1d(channels, self.conv.weight.to(dtype=x.dtype), dilation=self.conv.dilation)
         x = x + F.gelu(conv.transpose(1, 2))
         if self.mlp is not None:
             x = x + self.mlp(activation_norm(x, self.normalization))
@@ -60,7 +71,8 @@ class CausalCNN(nn.Module):
         super().__init__()
         self.config = config
         self.embedding = nn.Embedding(config.vocab_size, config.n_embd)
-        self.blocks = nn.Sequential(*(CausalConvBlock(config) for _ in range(config.n_layer)))
+        dilations = config.dilations if config.dilations is not None else (1,) * config.n_layer
+        self.blocks = nn.Sequential(*(CausalConvBlock(config, dilation) for dilation in dilations))
         self.lm_head = Linear(config.n_embd, config.vocab_size, bias=False)
 
     @torch.no_grad()

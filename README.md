@@ -26,7 +26,19 @@ To repeat a configuration, pass a fresh `--attempt` tag to both stages. The runn
 
 Use `architecture.params.normalization` to select `rmsnorm`, `layernorm`, or `none` for the residual stream. The dense model also accepts separate query and KV head counts and a window pattern. The CNN accepts kernel width and an `mlp_ratio` of zero to disable its MLPs. AdamW is available for both models and the original Muon/AdamW optimizer remains available for GPT. Use `evaluation.max_per_task: -1` in a new config for a full CORE run, or evaluate an existing checkpoint directly with the command below. Record the Git revision alongside the config and run IDs for reruns. Hardware and kernel differences can affect numerical results.
 
+The CNN also accepts `architecture.params.dilations`, with one positive integer per residual block. Omitting this setting uses ordinary convolutions in every block. The [dilated CNN experiments](wiki/concepts/dilated-cnn-training.md) use alternating dilation rates for a longer receptive field.
+
 To add another family, register its config and model classes in [the architecture registry](nanochat/architectures.py). The [CNN](nanochat/causal_cnn.py) shows the base model interface for initialization, parameter and FLOP counts, logits, and next-token loss. Generation can use the shared uncached path.
+
+### Compare sparse MoE and grouped-query attention
+
+The four [throughput recipes](wiki/concepts/sparse-attention-throughput.md) cross dense and top-1 sparse MLPs with three independent KV heads and a single KV head shared by three query heads. All four use about 73.5M parameters. Run a recipe through the same experiment runner.
+
+```bash
+python -m scripts.experiment experiments/sparse-moe-gqa-74m.yaml
+```
+
+Set `architecture.family: sparse_moe` with AdamW. Each token goes to one expert per layer, with no capacity limit or token dropping. `n_experts` sets the number of experts and `mlp_hidden_size` sets the width of each expert. `router_aux_loss_weight` controls the load-balancing term in the training objective. Validation BPB uses next-token cross-entropy. Set `n_kv_head` below `n_head` to enable grouped-query attention in either GPT family.
 
 ### Train and track on Apple Silicon
 

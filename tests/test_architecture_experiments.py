@@ -19,9 +19,9 @@ def build_model(family, **params):
     return model
 
 
-@pytest.mark.parametrize("mlp_ratio", [0, 2])
-def test_cnn_prefix_is_causal(mlp_ratio):
-    model = build_model("causal_cnn", mlp_ratio=mlp_ratio, normalization="layernorm")
+@pytest.mark.parametrize("mlp_ratio,dilations", [(0, None), (2, None), (0, [1, 2])])
+def test_cnn_prefix_is_causal(mlp_ratio, dilations):
+    model = build_model("causal_cnn", mlp_ratio=mlp_ratio, normalization="layernorm", dilations=dilations)
     original = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
     changed = original.clone()
     changed[:, 4:] = 21
@@ -31,18 +31,35 @@ def test_cnn_prefix_is_causal(mlp_ratio):
     assert model.blocks[0].conv.weight.grad.abs().sum().item() > 0
 
 
-@pytest.mark.parametrize("family", ["legacy", "dense_gpt", "causal_cnn"])
+def test_dilated_cnn_uses_its_configured_receptive_field():
+    model = build_model("causal_cnn", sequence_len=12, dilations=[1, 3])
+    assert model.config.receptive_field == 9
+    tokens = torch.arange(12).view(1, -1)
+    model(tokens)[0, -1, 0].backward()
+    gradients = model.embedding.weight.grad[:12].abs().sum(dim=1)
+    assert torch.all(gradients[:3] == 0)
+    assert torch.all(gradients[3:] > 0)
+
+
+@pytest.mark.parametrize("family", ["legacy", "dense_gpt", "causal_cnn", "dilated_cnn", "sparse_moe"])
 def test_checkpoint_loads_its_model_family(tmp_path, monkeypatch, family):
     if family == "causal_cnn":
         model = build_model(family, kernel_size=5, mlp_ratio=2)
+    elif family == "dilated_cnn":
+        model = build_model("causal_cnn", dilations=[1, 3])
     else:
-        model = build_model("dense_gpt", n_head=2, n_kv_head=1, window_pattern="L")
+        model = build_model("dense_gpt" if family == "legacy" else family,
+                            n_head=2, n_kv_head=1, window_pattern="L")
     metadata = {"model_config": asdict(model.config)}
     if family == "legacy":
         metadata["model_config"].pop("normalization")
         metadata["model_config"].pop("window_pattern")
+        metadata["model_config"].pop("mlp_hidden_size")
+        metadata["model_config"].pop("use_value_embeddings")
     else:
-        metadata["architecture_family"] = family
+        if family == "causal_cnn":
+            metadata["model_config"].pop("dilations")
+        metadata["architecture_family"] = "causal_cnn" if family == "dilated_cnn" else family
     checkpoint_manager.save_checkpoint(tmp_path, 1, model.state_dict(), None, metadata)
     tokenizer = SimpleNamespace(get_vocab_size=lambda: MODEL_DIMENSIONS["vocab_size"])
     monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
@@ -50,6 +67,46 @@ def test_checkpoint_loads_its_model_family(tmp_path, monkeypatch, family):
     assert type(loaded) is type(model)
     tokens = torch.tensor([[1, 2, 3]])
     torch.testing.assert_close(model(tokens), loaded(tokens))
+
+
+def test_moe_routes_tokens_without_dropping_them_and_balances_only_training_loss():
+    model = build_model("sparse_moe", n_head=2, n_kv_head=1, n_experts=3, mlp_hidden_size=16)
+    mlp = model.transformer.h[0].mlp
+    with torch.no_grad():
+        mlp.router.weight.zero_()
+        mlp.router.weight[:2, 0] = torch.tensor([1.0, -1.0])
+        for expert in mlp.experts:
+            expert.c_proj.weight.normal_()
+
+    x = torch.randn(1, 3, MODEL_DIMENSIONS["n_embd"])
+    x[0, :, 0] = torch.tensor([1.0, -2.0, 3.0])
+    gates = mlp.router(x).softmax(dim=-1)
+    expected = torch.stack([mlp.experts[e](x[0, i]) * gates[0, i, e] for i, e in enumerate((0, 1, 0))])
+    torch.testing.assert_close(mlp(x)[0], expected)
+
+    tokens = torch.tensor([[1, 2, 3]])
+    targets = torch.tensor([[2, 3, 4]])
+    train_loss = model(tokens, targets)
+    train_loss.backward()
+    assert mlp.router.weight.grad.abs().sum() > 0
+    assert mlp.experts[2].c_proj.weight.grad is None
+    per_token = model(tokens, targets, loss_reduction="none")
+    assert train_loss > per_token.mean()
+    torch.testing.assert_close(model.eval()(tokens, targets), per_token.mean())
+
+
+def test_throughput_matrix_matches_parameter_budget():
+    root = Path(__file__).resolve().parents[1] / "experiments"
+    for attention, kv_heads in (("mha", 3), ("gqa", 1)):
+        models = []
+        for family in ("dense_gpt", "sparse_moe"):
+            recipe = load_experiment(root / f"{family.replace('_', '-')}-{attention}-74m.yaml")
+            model = build_model_meta(recipe.family, recipe.model_params)
+            assert model.config.n_kv_head == kv_heads
+            assert 73_500_000 <= model.num_scaling_params()["total"] <= 74_000_000
+            models.append(model)
+        dense, moe = models
+        assert moe.estimate_flops() < dense.estimate_flops() / 2
 
 
 def test_fingerprints_reject_changed_dataset(tmp_path, monkeypatch):

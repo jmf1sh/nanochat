@@ -10,6 +10,9 @@ Can a model trained on modest consumer hardware exceed GPT-2's **0.256525** DCLM
 - [MPS baseline hypothesis](concepts/mps-baseline.md) proposes the first controlled ClimbMix pilot.
 - [MPS mixed-precision hypothesis](concepts/mps-mixed-precision.md) compares FP32, BF16, and FP16 base training.
 - [Dense GPT and causal CNN baselines](concepts/architecture-baselines.md) describes the versioned architecture comparison.
+- [Sparse MoE and grouped-query attention](concepts/sparse-attention-throughput.md) compares training throughput at about 73.5M parameters.
+- [Dilated residual CNNs](concepts/dilated-cnn-training.md) compares deeper causal CNNs at approximately 1M and 2M parameters.
+- [Tiny Transformers](concepts/tiny-transformer-training.md) compares dense attention with the dilated CNNs at those parameter budgets.
 - [Interpreting train loss and validation BPB](concepts/loss-calibration.md) explains the logged metrics and calibrates the numbers against target-token probabilities.
 - [Hypothesis and attempt template](documents/experiment-template.md) captures comparable plans and results.
 - [Research log](log.md) lists every attempt and what we learned from it.

@@ -4,12 +4,14 @@ import torch
 
 from nanochat.causal_cnn import CausalCNN, CausalCNNConfig
 from nanochat.gpt import GPT, GPTConfig
+from nanochat.sparse_moe import SparseMoEConfig, SparseMoEGPT
 
 
 DEFAULT_ARCHITECTURE = "dense_gpt"
 ARCHITECTURES = {
     DEFAULT_ARCHITECTURE: (GPTConfig, GPT),
     "causal_cnn": (CausalCNNConfig, CausalCNN),
+    "sparse_moe": (SparseMoEConfig, SparseMoEGPT),
 }
 
 
