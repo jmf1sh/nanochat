@@ -51,6 +51,9 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [project.optional-dependencies]
+research = [
+    "mlflow>=3.9,<4",
+]
 cpu = [
     "setuptools>=65.0.0",
     "torch==2.9.1",

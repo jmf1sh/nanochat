@@ -1,5 +1,55 @@
 # nanochat
 
+## Consumer-hardware research fork
+
+This fork investigates whether training on modest consumer hardware can exceed GPT-2's **0.256525** DCLM CORE score. The [research wiki](wiki/index.md) holds hypotheses and evaluation criteria. The [research log](wiki/log.md) records each attempt, including failures and inconclusive results.
+
+### Train and track on Apple Silicon
+
+```bash
+uv sync --locked --extra cpu --extra research
+source .venv/bin/activate
+export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat-research"
+export MLFLOW_DISABLE_TELEMETRY=1
+
+# Prepare this data directory once. Reuse its shards and tokenizer for matched runs.
+python -m nanochat.dataset -n 8
+python -m scripts.tok_train --max-chars=2000000000
+
+# Small pilot. Assign a unique checkpoint tag to each fresh attempt.
+python -m scripts.base_train --device-type mps --model-tag mps-pilot-01 \
+  --mlflow-run mps-pilot-01-train --hypothesis mps-baseline --seed 42 \
+  --depth 6 --window-pattern L --max-seq-len 512 --device-batch-size 1 \
+  --total-batch-size 8192 --num-iterations 200 --eval-every 50 \
+  --eval-tokens 65536 --sample-every -1 --core-metric-every -1
+```
+
+Keep PyTorch compilation enabled on MPS. Record the hardware and time budget before training. The pilot is sized to measure resource use and validation BPB before increasing the budget.
+
+### Score a checkpoint
+
+```bash
+python -m scripts.base_eval --device-type mps --eval core \
+  --model-tag mps-pilot-01 --step 200 --max-per-task -1 \
+  --mlflow-run mps-pilot-01-full-core --hypothesis mps-baseline
+```
+
+`--max-per-task -1` uses the full upstream CORE suite and reports the score, its margin from GPT-2, and whether it is **strictly above 0.256525**. Use a positive cap such as `16` for a screening run. MLflow records that result as sampled CORE. A tracked eval links to the training run ID found in the checkpoint metadata and saves per-task scores as JSON.
+
+### Review runs
+
+Tracking starts when you supply `--mlflow-run`. By default, the scripts write directly to a local SQLite database and artifact directory under `$NANOCHAT_BASE_DIR/mlflow`. Start the UI from a shell with the same `NANOCHAT_BASE_DIR` after the first tracked run. [MLflow tracking server documentation](https://mlflow.org/docs/latest/tracking/server/)
+
+```bash
+mlflow server --host 127.0.0.1 --port 5050 --workers 1 --no-serve-artifacts \
+  --backend-store-uri "sqlite:///$NANOCHAT_BASE_DIR/mlflow/tracking.db" \
+  --default-artifact-root "$NANOCHAT_BASE_DIR/mlflow/artifacts"
+```
+
+Open the [local MLflow UI](http://127.0.0.1:5050/) and select `nanochat-research`. Each completed or failed invocation writes an `attempt.md` artifact. Add the score, run IDs, and interpretation to the [research log](wiki/log.md). Mark an interrupted run's score as unavailable if evaluation never completed.
+
+## Upstream nanochat
+
 ![nanochat logo](dev/nanochat.png)
 ![scaling laws](dev/scaling_laws_jan26.png)
 

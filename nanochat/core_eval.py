@@ -176,9 +176,9 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     fewshot_examples = []
     if num_fewshot > 0:
         rng = random.Random(1234 + idx)
-        available_indices = [i for i in range(len(data)) if i != idx]
-        fewshot_indices = rng.sample(available_indices, num_fewshot)
-        fewshot_examples = [data[i] for i in fewshot_indices]
+        # Sample positions in the pool with the current item skipped.
+        fewshot_indices = rng.sample(range(len(data) - 1), num_fewshot)
+        fewshot_examples = [data[i + (i >= idx)] for i in fewshot_indices]
 
     # Render prompts and batch sequences based on task type
     if task_type == 'multiple_choice':
@@ -241,16 +241,17 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     return is_correct
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta):
+def evaluate_task(model, tokenizer, data, device, task_meta, max_per_task=-1):
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
-    correct = torch.zeros(len(data), dtype=torch.float32, device=device)
+    num_examples = min(len(data), max_per_task) if max_per_task > 0 else len(data)
+    correct = torch.zeros(num_examples, dtype=torch.float32, device=device)
     # stride the examples to each rank
-    for idx in range(rank, len(data), world_size):
+    for idx in range(rank, num_examples, world_size):
         is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)
         correct[idx] = float(is_correct)
     # sync results across all the processes if running distributed

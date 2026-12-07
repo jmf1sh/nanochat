@@ -35,6 +35,7 @@ from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
+from nanochat.research import add_research_args, tracked_run
 
 # -----------------------------------------------------------------------------
 # CORE evaluation
@@ -100,13 +101,10 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         with open(data_path, 'r', encoding='utf-8') as f:
             data = [json.loads(line.strip()) for line in f]
 
-        # Shuffle for consistent subsampling when using max_per_task
+        # Cap the scored rows while retaining the full pool for few-shot prompts.
         shuffle_rng = random.Random(1337)
         shuffle_rng.shuffle(data)
-        if max_per_task > 0:
-            data = data[:max_per_task]
-
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        accuracy = evaluate_task(model, tokenizer, data, device, task_meta, max_per_task)
         results[label] = accuracy
         random_baseline = random_baselines[label]
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
@@ -134,7 +132,12 @@ def main():
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
     parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
+    add_research_args(parser)
     args = parser.parse_args()
+    if args.mlflow_run and not args.model_tag:
+        parser.error("--mlflow-run requires --model-tag to identify the checkpoint")
+    if args.max_per_task <= 0:
+        args.max_per_task = -1
 
     # Parse evaluation modes
     eval_modes = set(mode.strip() for mode in args.eval.split(','))
@@ -145,6 +148,14 @@ def main():
 
     # Distributed / precision setup
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
+    try:
+        with tracked_run(args, "eval", device_type) as tracking:
+            run_evaluation(args, eval_modes, device_type, tracking)
+    finally:
+        compute_cleanup()
+
+
+def run_evaluation(args, eval_modes, device_type, tracking):
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
@@ -152,6 +163,13 @@ def main():
     token_bytes = get_token_bytes(device=device)
     model_name = f"base_model (step {meta['step']})"
     model_slug = f"base_model_{meta['step']:06d}"
+    if tracking.run_id:
+        model_slug += f"_{tracking.run_id}"
+    tracking.details["checkpoint step"] = meta["step"]
+    tracking.details["training MLflow run"] = meta.get("mlflow_run_id")
+    tracking.details["training validation BPB"] = meta.get("val_bpb")
+    tracking.params(checkpoint_step=meta["step"], training_run_id=meta.get("mlflow_run_id"))
+    tracking.artifact("checkpoint-metadata.json", meta)
 
     print0(f"Evaluating model: {model_name}")
     print0(f"Eval modes: {', '.join(sorted(eval_modes))}")
@@ -213,6 +231,7 @@ def main():
             bpb = evaluate_bpb(model, loader, steps, token_bytes)
             bpb_results[split_name] = bpb
             print0(f"{split_name} bpb: {bpb:.6f}")
+        tracking.metrics(meta["step"], **{f"{split}_bpb": bpb for split, bpb in bpb_results.items()})
 
     # --- CORE evaluation ---
     if 'core' in eval_modes:
@@ -220,6 +239,7 @@ def main():
         print0("CORE Evaluation")
         print0("="*80)
         core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task)
+        tracking.core(core_results, args.max_per_task, meta["step"])
 
         # Write CSV output
         if ddp_rank == 0:
@@ -235,9 +255,6 @@ def main():
                 f.write(f"{'CORE':<35}, {'':<10}, {core_results['core_metric']:<10.6f}\n")
             print0(f"\nResults written to: {output_csv_path}")
             print0(f"CORE metric: {core_results['core_metric']:.4f}")
-
-    compute_cleanup()
-
 
 if __name__ == "__main__":
     main()
