@@ -1,9 +1,11 @@
 from dataclasses import asdict
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 
 from nanochat.architectures import build_model_meta
 from nanochat import checkpoint_manager, dataset
@@ -135,3 +137,37 @@ def test_committed_recipes_load_and_duplicate_keys_fail(tmp_path):
     bad.write_text("version: 1\nversion: 2\n")
     with pytest.raises(ValueError, match="duplicate"):
         load_experiment(bad)
+
+
+@pytest.mark.parametrize("budget", [1800, 0, -1, True, 1.5])
+def test_experiment_wall_time_budget_requires_a_positive_integer(tmp_path, budget):
+    source = Path(__file__).resolve().parents[1] / "experiments" / "causal-cnn-pilot.yaml"
+    config = yaml.safe_load(source.read_text())
+    config["training"]["wall_time_seconds"] = budget
+    path = tmp_path / "experiment.yaml"
+    path.write_text(yaml.safe_dump(config))
+    if budget == 1800:
+        assert load_experiment(path).config["training"]["wall_time_seconds"] == budget
+    else:
+        with pytest.raises(ValueError, match="training.wall_time_seconds must be a positive integer"):
+            load_experiment(path)
+
+
+def test_experiment_runner_resumes_latest_into_a_distinct_attempt(tmp_path, monkeypatch):
+    from scripts import base_train, experiment
+
+    recipe = Path(__file__).resolve().parents[1] / "experiments" / "causal-cnn-pilot.yaml"
+    source = tmp_path / "base_checkpoints" / "source"
+    source.mkdir(parents=True)
+    for step in (2, 7):
+        (source / f"model_{step:06d}.pt").touch()
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(experiment, "data_fingerprints", lambda _: None)
+    monkeypatch.setattr(base_train, "main", lambda args, card: inspected.extend(args))
+    monkeypatch.setattr(sys, "argv", ["experiment", str(recipe), "--resume-from", "source", "--attempt", "continuation"])
+    inspected = []
+    experiment.main()
+    options = dict(zip(inspected[::2], inspected[1::2]))
+    assert options["--model-tag"] == "continuation"
+    assert options["--resume-from-tag"] == "source"
+    assert options["--resume-from-step"] == "7"

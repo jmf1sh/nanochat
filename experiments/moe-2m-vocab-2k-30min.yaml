@@ -1,0 +1,54 @@
+version: 1
+id: moe-2m-vocab-2k-30min
+hypothesis: moe-vs-cnn-time-budget
+architecture:
+  family: sparse_moe
+  params:
+    sequence_len: 512
+    vocab_size: 2048
+    n_layer: 6
+    n_embd: 96
+    n_head: 3
+    n_kv_head: 1
+    window_pattern: L
+    normalization: rmsnorm
+    mlp_hidden_size: 160
+    use_value_embeddings: false
+    n_experts: 8
+    router_aux_loss_weight: 0.01
+optimizer:
+  family: adamw
+  lr: 0.001
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+training:
+  device_type: mps
+  dtype: float32
+  compile: false
+  seed: 42
+  device_batch_size: 2
+  total_batch_size: 4096
+  num_iterations: 100000
+  warmup_steps: 40
+  warmdown_ratio: 0.2
+  final_lr_frac: 0.1
+  eval_every: 200
+  eval_tokens: 262144
+  sample_every: -1
+  save_every: 1000
+  wall_time_seconds: 1800
+evaluation:
+  modes:
+  - bpb
+  max_per_task: 1
+  device_batch_size: 1
+  split_tokens: 262144
+data:
+  files:
+    base_data_climbmix/shard_00000.parquet: 054ddbd98abf30d773c54de578fc9d579bafeb6c14e04e97bd36aa90e825bf9b
+    base_data_climbmix/shard_06542.parquet: 769fe59d108dfd2cfa186c63173b83fbfb90a7adb3519519ba6eaa6ca9889f94
+    tokenizer/tokenizer.pkl: 394a9e266dbee7829bb1f9941e08e817c3b0909f12fbc3ca015b7e4c14a21c3d
+    tokenizer/token_bytes.pt: 7119c8843242f39fc7dec254cad6d62553261fc182391e2823c103e6be2c24c8

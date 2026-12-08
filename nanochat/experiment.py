@@ -92,7 +92,7 @@ def load_experiment(path):
             raise ValueError(f"architecture.params.{key} must be a positive integer")
     training = config["training"]
     check_keys(training, TRAIN_REQUIRED | {"dtype", "compile"},
-               TRAIN_OPTIONS - TRAIN_REQUIRED | {"world_size"}, "training")
+               TRAIN_OPTIONS - TRAIN_REQUIRED | {"world_size", "wall_time_seconds"}, "training")
     if training["device_type"] not in {"cpu", "mps", "cuda"} or training["dtype"] not in {"float32", "bfloat16", "float16"}:
         raise ValueError("Specify an explicit training device and dtype")
     if type(training["compile"]) is not bool:
@@ -100,6 +100,10 @@ def load_experiment(path):
     for key in ("num_iterations", "device_batch_size", "total_batch_size"):
         if type(training[key]) is not int or training[key] < 1:
             raise ValueError(f"training.{key} must be a positive integer")
+    if "wall_time_seconds" in training:
+        budget = training["wall_time_seconds"]
+        if type(budget) is not int or budget < 1:
+            raise ValueError("training.wall_time_seconds must be a positive integer")
     for key in ("seed", "eval_every", "eval_tokens", "sample_every", "save_every", "warmup_steps"):
         if key in training and type(training[key]) is not int:
             raise ValueError(f"training.{key} must be an integer")

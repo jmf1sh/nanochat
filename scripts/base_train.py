@@ -71,6 +71,7 @@ parser.add_argument("--warmup-steps", type=int, default=40, help="number of step
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+parser.add_argument("--resume-from-tag", type=str, default=None, help="load the resume checkpoint from a separate model tag")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -85,10 +86,15 @@ parser.add_argument("--seed", type=int, default=42, help="model initialization s
 
 
 def train(args, device_type, tracking, experiment=None):
+    started_at = time.monotonic()
     family = experiment.family if experiment else DEFAULT_ARCHITECTURE
     optimizer_config = experiment.config["optimizer"] if experiment else {"family": "muon_adamw"}
     optimizer_family = optimizer_config["family"]
     compile_model = experiment.config["training"]["compile"] if experiment else True
+    wall_budget = experiment.config["training"].get("wall_time_seconds") if experiment else None
+    if wall_budget is not None:
+        tracking.params(wall_time_budget_seconds=wall_budget)
+        print0(f"Training wall-time budget: {wall_budget:,} seconds (final evaluation and checkpoint follow)")
     tracking.params(architecture_family=family, optimizer_family=optimizer_family, compile_model=compile_model)
     tracking.details["architecture"] = family
     tracking.details["optimizer"] = optimizer_family
@@ -176,20 +182,26 @@ def train(args, device_type, tracking, experiment=None):
     if tracking.run_id:
         tracking.details["checkpoint"] = output_dirname
         tracking.artifact("training-data.json", {"shards": list_parquet_files()})
-    if experiment and master_process:
-        os.makedirs(checkpoint_dir, exist_ok=False)
     resuming = args.resume_from_step != -1
     if resuming:
-        print0(f"Resuming optimization from step {args.resume_from_step}")
-        model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+        source_dir = os.path.join(base_dir, "base_checkpoints", args.resume_from_tag or output_dirname)
+        print0(f"Resuming optimization from {source_dir} at step {args.resume_from_step}")
+        model_data, optimizer_data, meta_data = load_checkpoint(source_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
         if meta_data.get("architecture_family", DEFAULT_ARCHITECTURE) != family:
             raise ValueError("The checkpoint architecture does not match the training architecture")
         if meta_data.get("optimizer_family", "muon_adamw") != optimizer_family:
             raise ValueError("The checkpoint optimizer does not match the training optimizer")
+        if experiment:
+            source_config = type(model_config)(**meta_data["model_config"])
+            if source_config != model_config:
+                raise ValueError("The checkpoint model configuration does not match the training configuration")
         if meta_data.get("mlflow_run_id"):
             tracking.details["resumed from MLflow run"] = meta_data["mlflow_run_id"]
+        tracking.details["resumed from step"] = args.resume_from_step
         model.load_state_dict(model_data, strict=True, assign=True)
         del model_data # free up this memory after the copy
+    if experiment and master_process:
+        os.makedirs(checkpoint_dir, exist_ok=False)
 
     # -----------------------------------------------------------------------------
     # FP8 training initialization and management (this has to be done before torch.compile)
@@ -360,6 +372,11 @@ def train(args, device_type, tracking, experiment=None):
     if resuming:
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
+        if experiment and optimizer_family == "adamw":
+            # The continuation recipe sets the schedule's base LR while keeping Adam moments and counters.
+            for group in optimizer.param_groups:
+                group["initial_lr"] = optimizer_config["lr"]
+                group["lr"] = optimizer_config["lr"]
 
     # -----------------------------------------------------------------------------
     # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -395,18 +412,27 @@ def train(args, device_type, tracking, experiment=None):
         print0(f"Calculated number of iterations from target data:param ratio: {num_iterations:,}")
     else:
         raise ValueError("No training horizon specified")
-    total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
-    print0(f"Total number of training tokens: {total_tokens:,}")
-    print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20
-    print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
+    total_tokens = total_batch_size * num_iterations
+    if wall_budget is None:
+        print0(f"Total number of training tokens: {total_tokens:,}")
+        print0(f"Tokens : Scaling params ratio: {total_tokens / num_scaling_params:.2f}")
+        print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
+    else:
+        print0(f"Iteration limit: {num_iterations:,} updates ({total_tokens:,} token positions maximum)")
 
     # Learning rate schedule (linear warmup, constant, linear warmdown)
-    def get_lr_multiplier(it):
+    def get_lr_multiplier(it, elapsed):
         warmup_iters = args.warmup_steps
-        warmdown_iters = round(args.warmdown_ratio * num_iterations)
         if it < warmup_iters:
             return (it + 1) / warmup_iters
-        elif it <= num_iterations - warmdown_iters:
+        if wall_budget is not None:
+            warmdown_seconds = args.warmdown_ratio * wall_budget
+            if not warmdown_seconds:
+                return 1.0
+            progress = min(1.0, max(0.0, (wall_budget - elapsed) / warmdown_seconds))
+            return progress + (1 - progress) * args.final_lr_frac
+        warmdown_iters = round(args.warmdown_ratio * num_iterations)
+        if it <= num_iterations - warmdown_iters:
             return 1.0
         else:
             progress = (num_iterations - it) / warmdown_iters
@@ -467,13 +493,25 @@ def train(args, device_type, tracking, experiment=None):
         ]
         tracking.artifact("optimizer-config.json", {"family": optimizer_family, "param_groups": optimizer_groups})
 
+    # Use the same clock across ranks for the deadline and learning-rate schedule.
+    clock_tensor = torch.zeros((), device=device) if wall_budget is not None and ddp_world_size > 1 else None
+    ema_beta = 0.9
     # Go!
     while True:
-        last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
+        elapsed = time.monotonic() - started_at
+        if clock_tensor is not None:
+            clock_tensor.fill_(elapsed)
+            dist.broadcast(clock_tensor, src=0)
+            elapsed = clock_tensor.item()
+        reached_deadline = wall_budget is not None and elapsed >= wall_budget
+        last_step = step == num_iterations or reached_deadline
+        if reached_deadline:
+            print0(f"Reached training deadline after {step:,} updates ({elapsed:.2f} seconds)")
         flops_so_far = num_flops_per_token * total_batch_size * step
 
         # once in a while: evaluate the val bpb (all ranks participate)
-        if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        resume_baseline = experiment is not None and resuming and step == args.resume_from_step
+        if args.eval_every > 0 and (last_step or resume_baseline or step % args.eval_every == 0):
             model.eval()
             val_loader = build_val_loader()
             eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
@@ -488,7 +526,7 @@ def train(args, device_type, tracking, experiment=None):
                 "total_training_time": total_training_time,
                 "val/bpb": val_bpb,
             })
-            tracking.metrics(step, val_bpb=val_bpb)
+            tracking.metrics(step, val_bpb=val_bpb, validation_checkpoint_wall_seconds=elapsed)
             model.train()
 
         # once in a while: estimate the CORE metric (all ranks participate)
@@ -564,13 +602,18 @@ def train(args, device_type, tracking, experiment=None):
 
         # termination conditions (TODO: possibly also add loss explosions etc.)
         if last_step:
+            if reached_deadline:
+                final_metrics = dict(tokens_seen=step * total_batch_size, training_wall_seconds=elapsed)
+                if step:
+                    final_metrics["train_loss"] = smooth_train_loss / (1 - ema_beta**step)
+                tracking.metrics(step, **final_metrics)
             break
 
         # -------------------------------------------------------------------------
         # single training step
         # evaluate the gradient
         synchronize()
-        t0 = time.time()
+        t0 = time.monotonic()
         for micro_step in range(grad_accum_steps):
             loss = model(x, y)
             train_loss = loss.detach() # for logging
@@ -581,7 +624,7 @@ def train(args, device_type, tracking, experiment=None):
                 loss.backward()
             x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         # step the optimizer
-        lrm = get_lr_multiplier(step)
+        lrm = get_lr_multiplier(step, elapsed)
         if optimizer_family == "muon_adamw":
             muon_momentum = get_muon_momentum(step)
             muon_weight_decay = get_weight_decay(step)
@@ -605,15 +648,14 @@ def train(args, device_type, tracking, experiment=None):
         model.zero_grad(set_to_none=True)
         train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
         synchronize()
-        t1 = time.time()
+        t1 = time.monotonic()
         dt = t1 - t0
         # -------------------------------------------------------------------------
 
         # logging (CPU action only)
-        ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
         smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
         debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
-        pct_done = 100 * step / num_iterations
+        pct_done = 100 * (step / num_iterations if wall_budget is None else elapsed / wall_budget)
         tok_per_sec = int(total_batch_size / dt)
         flops_per_sec = num_flops_per_token * total_batch_size / dt
         mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
@@ -621,7 +663,9 @@ def train(args, device_type, tracking, experiment=None):
             total_training_time += dt # only count the time after the first 10 steps
         # Calculate ETA based on average time per step (excluding first 10 steps)
         steps_done = step - 10
-        if steps_done > 0:
+        if wall_budget is not None:
+            eta_str = f" | eta: {(wall_budget - elapsed)/60:.1f}m"
+        elif steps_done > 0:
             avg_time_per_step = total_training_time / steps_done
             remaining_steps = num_iterations - step
             eta_seconds = remaining_steps * avg_time_per_step
@@ -647,7 +691,8 @@ def train(args, device_type, tracking, experiment=None):
             metrics = dict(train_loss=debiased_smooth_loss, tokens_per_second=tok_per_sec,
                            step_seconds=dt, tokens_seen=(step + 1) * total_batch_size,
                            training_flops=(step + 1) * total_batch_size * num_flops_per_token,
-                           training_seconds_excluding_warmup=total_training_time)
+                           training_seconds_excluding_warmup=total_training_time,
+                           training_wall_seconds=time.monotonic() - started_at)
             if device_type == "mps":
                 metrics["mps_driver_allocated_bytes"] = torch.mps.driver_allocated_memory()
             if scaler is not None:
