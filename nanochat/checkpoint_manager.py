@@ -5,11 +5,12 @@ import os
 import re
 import json
 import logging
+from pathlib import Path
 import torch
 
 from nanochat.common import get_base_dir
 from nanochat.architectures import DEFAULT_ARCHITECTURE, build_model_meta
-from nanochat.tokenizer import get_tokenizer
+from nanochat.tokenizer import get_tokenizer, get_tokenizer_sha256
 from nanochat.common import setup_default_logging
 
 # Set up logging
@@ -38,24 +39,53 @@ def _patch_missing_keys(model_data, model_config):
         model_data["x0_lambdas"] = torch.zeros(n_layer)
         log0(f"Patching missing x0_lambdas in model data to 0.0")
 
+def _save_checkpoint_tensor(path, data):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("wb") as file:
+        torch.save(data, file)
+    temporary.replace(path)
+
+
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
-    if rank == 0:
-        os.makedirs(checkpoint_dir, exist_ok=True)
-        # Save the model state parameters
-        model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-        torch.save(model_data, model_path)
-        logger.info(f"Saved model parameters to: {model_path}")
-        # Save the metadata dict as json
-        meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta_data, f, indent=2)
-        logger.info(f"Saved metadata to: {meta_path}")
-    # Note that optimizer state is sharded across ranks, so each rank must save its own.
+    checkpoint_dir = Path(checkpoint_dir)
+    if rank == 0 or optimizer_data is not None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
     if optimizer_data is not None:
-        os.makedirs(checkpoint_dir, exist_ok=True)
-        optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
-        torch.save(optimizer_data, optimizer_path)
+        optimizer_path = checkpoint_dir / f"optim_{step:06d}_rank{rank:d}.pt"
+        _save_checkpoint_tensor(optimizer_path, optimizer_data)
         logger.info(f"Saved optimizer state to: {optimizer_path}")
+    if rank == 0:
+        model_path = checkpoint_dir / f"model_{step:06d}.pt"
+        _save_checkpoint_tensor(model_path, model_data)
+        logger.info(f"Saved model parameters to: {model_path}")
+        # Publish metadata after the model and local optimizer have landed.
+        meta_path = checkpoint_dir / f"meta_{step:06d}.json"
+        temporary = meta_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(meta_data, indent=2), encoding="utf-8")
+        temporary.replace(meta_path)
+        logger.info(f"Saved metadata to: {meta_path}")
+
+
+def resumable_checkpoint_steps(checkpoint_dir):
+    directory = Path(checkpoint_dir)
+    steps = []
+    for meta in directory.glob("meta_*.json"):
+        match = re.fullmatch(r"meta_(\d+)\.json", meta.name)
+        if match is None:
+            continue
+        stamp = match[1]
+        if (directory / f"model_{stamp}.pt").is_file() and (directory / f"optim_{stamp}_rank0.pt").is_file():
+            steps.append(int(stamp))
+    return sorted(steps)
+
+
+def prune_training_checkpoints(checkpoint_dir, keep_last):
+    directory = Path(checkpoint_dir)
+    for step in resumable_checkpoint_steps(directory)[:-keep_last]:
+        # Remove the completion marker before deleting the weights and optimizer.
+        for name in (f"meta_{step:06d}.json", f"model_{step:06d}.pt", f"optim_{step:06d}_rank0.pt"):
+            (directory / name).unlink(missing_ok=True)
+        logger.info(f"Pruned training checkpoint at step {step} in {directory}")
 
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     # Load the model state
@@ -83,6 +113,8 @@ def build_model(checkpoint_dir, step, device, phase):
     """
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, step, device, load_optimizer=False)
+    if "tokenizer_sha256" in meta_data and meta_data["tokenizer_sha256"] != get_tokenizer_sha256():
+        raise ValueError("The selected tokenizer does not match the checkpoint tokenizer")
     if device.type in {"cpu", "mps"}:
         # Convert bfloat16 tensors to float for CPU inference
         model_data = {
@@ -112,6 +144,9 @@ def build_model(checkpoint_dir, step, device, phase):
     tokenizer = get_tokenizer()
     # Sanity check: compatibility between model and tokenizer
     assert tokenizer.get_vocab_size() == model_config_kwargs["vocab_size"], f"Tokenizer vocab size {tokenizer.get_vocab_size()} does not match model config vocab size {model_config_kwargs['vocab_size']}"
+    copy_bos = getattr(model.config, "copy_bos_token_id", None)
+    if copy_bos is not None and copy_bos != tokenizer.get_bos_token_id():
+        raise ValueError("Checkpoint copy_bos_token_id does not match the tokenizer")
     return model, tokenizer, meta_data
 
 

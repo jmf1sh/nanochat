@@ -3,12 +3,15 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import yaml
 
 from nanochat.architectures import build_model_meta
 from nanochat import checkpoint_manager, dataset
+from nanochat.causal_cnn import copy_candidates
+from nanochat.dataloader import packed_token_batches
 from nanochat.experiment import data_fingerprints, load_experiment
 
 
@@ -43,12 +46,36 @@ def test_dilated_cnn_uses_its_configured_receptive_field():
     assert torch.all(gradients[3:] > 0)
 
 
-@pytest.mark.parametrize("family", ["legacy", "dense_gpt", "causal_cnn", "dilated_cnn", "sparse_moe"])
+def test_copy_cnn_uses_only_the_latest_match_in_the_current_document():
+    tokens = torch.tensor([[0, 3, 2, 3, 1, 3, 0, 3], [0, 2, 2, 3, 0, 2, 3, 2]])
+    candidate, distance = copy_candidates(tokens, bos_token_id=0)
+    torch.testing.assert_close(distance, torch.tensor([
+        [-1, -1, -1, 1, -1, 1, -1, -1],
+        [-1, -1, 0, -1, -1, -1, -1, 1],
+    ]))
+    torch.testing.assert_close(candidate[distance >= 0], torch.tensor([2, 1, 2, 3]))
+    model = build_model("causal_cnn", copy_bos_token_id=0)
+    log_probs = model(tokens)
+    target = torch.tensor([[3, 2, 3, 2, 3, 0, 3, -1], [2, 2, 3, 0, 2, 3, 2, 3]])
+    loss = model(tokens, target, loss_reduction="none")
+    expected = torch.nn.functional.nll_loss(log_probs.flatten(0, 1), target.flatten(), ignore_index=-1, reduction="none")
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(log_probs.exp().sum(-1), torch.ones_like(tokens, dtype=torch.float32))
+    for end in range(1, tokens.size(1) + 1):
+        torch.testing.assert_close(model(tokens[:, :end])[:, -1], log_probs[:, end - 1])
+    assert model(tokens, target, copy_max_distance=0) != model(tokens, target)
+    model(tokens, target).backward()
+    assert model.copy_gate.bias.grad.abs().item() > 0
+
+
+@pytest.mark.parametrize("family", ["legacy", "dense_gpt", "causal_cnn", "dilated_cnn", "copy_cnn", "sparse_moe"])
 def test_checkpoint_loads_its_model_family(tmp_path, monkeypatch, family):
     if family == "causal_cnn":
         model = build_model(family, kernel_size=5, mlp_ratio=2)
     elif family == "dilated_cnn":
         model = build_model("causal_cnn", dilations=[1, 3])
+    elif family == "copy_cnn":
+        model = build_model("causal_cnn", copy_bos_token_id=0)
     else:
         model = build_model("dense_gpt" if family == "legacy" else family,
                             n_head=2, n_kv_head=1, window_pattern="L")
@@ -61,9 +88,9 @@ def test_checkpoint_loads_its_model_family(tmp_path, monkeypatch, family):
     else:
         if family == "causal_cnn":
             metadata["model_config"].pop("dilations")
-        metadata["architecture_family"] = "causal_cnn" if family == "dilated_cnn" else family
+        metadata["architecture_family"] = "causal_cnn" if family in ("dilated_cnn", "copy_cnn") else family
     checkpoint_manager.save_checkpoint(tmp_path, 1, model.state_dict(), None, metadata)
-    tokenizer = SimpleNamespace(get_vocab_size=lambda: MODEL_DIMENSIONS["vocab_size"])
+    tokenizer = SimpleNamespace(get_vocab_size=lambda: MODEL_DIMENSIONS["vocab_size"], get_bos_token_id=lambda: 0)
     monkeypatch.setattr(checkpoint_manager, "get_tokenizer", lambda: tokenizer)
     loaded, _, _ = checkpoint_manager.build_model(tmp_path, 1, torch.device("cpu"), "eval")
     assert type(loaded) is type(model)
@@ -126,6 +153,59 @@ def test_fingerprints_reject_changed_dataset(tmp_path, monkeypatch):
     (tmp_path / files[0]).write_bytes(b"different")
     with pytest.raises(ValueError, match="fingerprint mismatch"):
         data_fingerprints(fingerprints)
+
+
+def test_shared_tokenizer_preserves_manifest_keys_and_rejects_checkpoint_mismatch(tmp_path, monkeypatch):
+    root = tmp_path / "corpus"
+    data_dir = root / "base_data_climbmix"
+    data_dir.mkdir(parents=True)
+    for name in ("train.parquet", "val.parquet"):
+        (data_dir / name).write_bytes(name.encode())
+    shared = tmp_path / "shared-tokenizer"
+    shared.mkdir()
+    (shared / "tokenizer.pkl").write_bytes(b"tokenizer")
+    (shared / "token_bytes.pt").write_bytes(b"token bytes")
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(root))
+    monkeypatch.setenv("NANOCHAT_TOKENIZER_DIR", "../shared-tokenizer")
+    monkeypatch.setattr(dataset, "DATA_DIR", str(data_dir))
+
+    fingerprints = data_fingerprints()
+    assert fingerprints.keys() == {
+        "base_data_climbmix/train.parquet", "base_data_climbmix/val.parquet",
+        "tokenizer/tokenizer.pkl", "tokenizer/token_bytes.pt",
+    }
+    model = build_model("causal_cnn")
+    metadata = {"model_config": asdict(model.config), "architecture_family": "causal_cnn",
+                "tokenizer_sha256": fingerprints["tokenizer/tokenizer.pkl"]}
+    checkpoint_manager.save_checkpoint(root, 1, model.state_dict(), None, metadata)
+    (shared / "tokenizer.pkl").write_bytes(b"different tokenizer")
+    with pytest.raises(ValueError, match="fingerprint mismatch.*tokenizer.pkl"):
+        data_fingerprints(fingerprints)
+    with pytest.raises(ValueError, match="does not match the checkpoint tokenizer"):
+        checkpoint_manager.build_model(root, 1, torch.device("cpu"), "eval")
+
+
+def test_packed_epoch_cursor_and_partial_batch():
+    tokens = np.arange(12, dtype="<u2")
+    first, second = list(packed_token_batches(tokens, 2, 3, 0, "cpu"))
+    assert first[2] == {"packed_position": 0}
+    assert second[2] == {"packed_position": 6}
+    torch.testing.assert_close(first[1].flatten(), torch.arange(1, 7))
+    torch.testing.assert_close(second[1].flatten(), torch.tensor([7, 8, 9, 10, 11, -1]))
+    resumed, = packed_token_batches(tokens, 2, 3, 0, "cpu", start=second[2]["packed_position"])
+    torch.testing.assert_close(resumed[0], second[0])
+    torch.testing.assert_close(resumed[1], second[1])
+
+
+def test_checkpoint_retention_keeps_latest_complete_training_saves(tmp_path):
+    checkpoints = checkpoint_manager
+    for step in (10, 20, 30):
+        checkpoints.save_checkpoint(tmp_path, step, {"weight": torch.tensor(step)}, {}, {"step": step})
+    (tmp_path / "model_000040.pt").touch()  # A write that did not reach the completion marker.
+    assert checkpoints.resumable_checkpoint_steps(tmp_path) == [10, 20, 30]
+    checkpoints.prune_training_checkpoints(tmp_path, keep_last=2)
+    assert checkpoints.resumable_checkpoint_steps(tmp_path) == [20, 30]
+    assert not list(tmp_path.glob("*000010*"))
 
 
 def test_committed_recipes_load_and_duplicate_keys_fail(tmp_path):

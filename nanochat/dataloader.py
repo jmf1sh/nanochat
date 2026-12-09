@@ -16,6 +16,7 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
+import numpy as np
 import torch
 import pyarrow.parquet as pq
 
@@ -164,3 +165,17 @@ def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets
+
+
+def packed_token_batches(tokens, batch_size, sequence_len, bos_token, device, start=0):
+    """Read a single contiguous token pass with an exact target-position cursor."""
+    positions = batch_size * sequence_len
+    for offset in range(start, len(tokens) - 1, positions):
+        row = np.array(tokens[offset:offset + positions + 1], dtype=np.int64)
+        valid = len(row) - 1
+        if valid < positions:
+            row = np.pad(row, (0, positions - valid), constant_values=bos_token)
+        inputs = torch.from_numpy(row[:-1]).reshape(batch_size, sequence_len)
+        targets = torch.from_numpy(row[1:].copy()).reshape(batch_size, sequence_len)
+        targets.reshape(-1)[valid:] = -1
+        yield inputs.to(device), targets.to(device), {"packed_position": offset}

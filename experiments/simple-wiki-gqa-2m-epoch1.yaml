@@ -1,0 +1,56 @@
+version: 1
+id: simple-wiki-gqa-2m-epoch1
+hypothesis: simple-wiki-factual-pretraining
+architecture:
+  family: dense_gpt
+  params:
+    sequence_len: 512
+    vocab_size: 2048
+    n_layer: 6
+    n_embd: 144
+    n_head: 3
+    n_kv_head: 1
+    window_pattern: L
+    normalization: rmsnorm
+    mlp_hidden_size: 624
+    use_value_embeddings: false
+optimizer:
+  family: adamw
+  lr: 0.002
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+training:
+  device_type: mps
+  dtype: float32
+  compile: false
+  seed: 42
+  device_batch_size: 2
+  total_batch_size: 4096
+  num_iterations: 28605
+  warmup_steps: 1430
+  warmdown_ratio: 0.2
+  final_lr_frac: 0.1
+  eval_every: 2048
+  eval_tokens: 262144
+  sample_every: -1
+  save_every: -1
+  save_every_seconds: 600
+  keep_last_checkpoints: 2
+evaluation:
+  modes:
+  - bpb
+  max_per_task: 1
+  device_batch_size: 1
+  split_tokens: 262144
+data:
+  tokenizer_dir: ../../vocab-2k/tokenizer
+  packed_train: train.tokens.u16
+  files:
+    base_data_climbmix/train.parquet: 219650d32a46cae11ea01f285a0760e6dbedfff810da96d42c45a91319334cfe
+    base_data_climbmix/validation.parquet: 4edbef949742950901a8374c34f7f164efa3c5742cfe3313753561b6492e6cf0
+    train.tokens.u16: ce4891dc09e30968693716ed815d2aee6b803bc2ff9268c5b14c0b5ac6cb0154
+    tokenizer/tokenizer.pkl: 394a9e266dbee7829bb1f9941e08e817c3b0909f12fbc3ca015b7e4c14a21c3d
+    tokenizer/token_bytes.pt: 7119c8843242f39fc7dec254cad6d62553261fc182391e2823c103e6be2c24c8

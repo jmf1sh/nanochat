@@ -5,6 +5,8 @@ BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken
 import os
 import copy
 from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
 
 SPECIAL_TOKENS = [
     # every document begins with the Beginning of Sequence (BOS) token that delimits documents
@@ -261,18 +263,21 @@ class RustBPETokenizer:
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 
-def get_tokenizer():
+def get_tokenizer_dir():
     from nanochat.common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    return RustBPETokenizer.from_directory(tokenizer_dir)
+    return Path(get_base_dir()) / os.environ.get("NANOCHAT_TOKENIZER_DIR", "tokenizer")
+
+
+def get_tokenizer_sha256():
+    return sha256((get_tokenizer_dir() / "tokenizer.pkl").read_bytes()).hexdigest()
+
+
+def get_tokenizer():
+    return RustBPETokenizer.from_directory(get_tokenizer_dir())
 
 def get_token_bytes(device="cpu"):
     import torch
-    from nanochat.common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
+    token_bytes_path = get_tokenizer_dir() / "token_bytes.pt"
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:
         token_bytes = torch.load(f, map_location=device)

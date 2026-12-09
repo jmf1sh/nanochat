@@ -12,7 +12,7 @@ import yaml
 TRAIN_OPTIONS = {
     "device_type", "num_iterations", "device_batch_size", "total_batch_size", "seed",
     "eval_every", "eval_tokens", "sample_every", "save_every", "warmup_steps",
-    "warmdown_ratio", "final_lr_frac",
+    "warmdown_ratio", "final_lr_frac", "save_every_seconds", "keep_last_checkpoints",
 }
 TRAIN_REQUIRED = {"device_type", "num_iterations", "device_batch_size", "total_batch_size", "seed"}
 MUON_OPTIONS = {"embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay"}
@@ -156,7 +156,20 @@ def load_experiment(path):
             raise ValueError(f"evaluation.{key} must be a positive integer")
     if "bpb" in modes and evaluation["split_tokens"] < world_size * evaluation["device_batch_size"] * model_params["sequence_len"]:
         raise ValueError("evaluation.split_tokens must cover at least one global microbatch")
-    check_keys(config["data"], {"files"}, set(), "data")
+    check_keys(config["data"], {"files"}, {"tokenizer_dir", "packed_train"}, "data")
+    tokenizer_dir = config["data"].get("tokenizer_dir", "tokenizer")
+    if not isinstance(tokenizer_dir, str) or not tokenizer_dir.strip():
+        raise ValueError("data.tokenizer_dir must be a nonempty path")
+    if "packed_train" in config["data"]:
+        packed_train = config["data"]["packed_train"]
+        if (not isinstance(packed_train, str) or not packed_train.strip() or Path(packed_train).is_absolute()
+                or ".." in Path(packed_train).parts or Path(packed_train).suffix != ".u16"):
+            raise ValueError("data.packed_train must be a relative .u16 token file inside the data directory")
+        if world_size != 1 or optimizer["family"] != "adamw" or "wall_time_seconds" in training:
+            raise ValueError("Packed epoch training requires one rank, AdamW, and an update budget")
+    for key in ("save_every_seconds", "keep_last_checkpoints"):
+        if key in training and (type(training[key]) is not int or training[key] < 1 or world_size != 1):
+            raise ValueError(f"training.{key} requires a positive integer and one rank")
     files = config["data"]["files"]
     if not isinstance(files, dict) or not files or any(
         not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -166,17 +179,23 @@ def load_experiment(path):
     return Experiment(path, source, sha256(raw).hexdigest(), config)
 
 
-def data_fingerprints(expected=None):
+def data_fingerprints(expected=None, packed_train=None):
     """Hash the same sorted dataset that the loader sees, plus tokenizer inputs."""
     from nanochat.common import get_base_dir
     from nanochat.dataset import list_parquet_files
+    from nanochat.tokenizer import get_tokenizer_dir
 
     root = Path(os.path.abspath(get_base_dir()))
     shards = [Path(os.path.abspath(shard)) for shard in list_parquet_files()]
     if len(shards) < 2:
         raise ValueError("Expected at least one training shard and one validation shard")
-    paths = shards + [root / "tokenizer" / name for name in ("tokenizer.pkl", "token_bytes.pt")]
-    files = {path.relative_to(root).as_posix(): path for path in paths}
+    files = {path.relative_to(root).as_posix(): path for path in shards}
+    if packed_train is not None:
+        files[Path(packed_train).as_posix()] = root / packed_train
+    # Keep tokenizer fingerprint keys stable when the same files are shared across corpora.
+    tokenizer_dir = get_tokenizer_dir()
+    for name in ("tokenizer.pkl", "token_bytes.pt"):
+        files[f"tokenizer/{name}"] = tokenizer_dir / name
     if expected is not None:
         check_keys(expected, files.keys(), set(), "data.files")
     fingerprints = {}

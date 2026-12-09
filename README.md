@@ -24,9 +24,20 @@ python -m scripts.experiment experiments/causal-cnn-pilot.yaml --stage eval
 
 To repeat a configuration, pass a fresh `--attempt` tag to both stages. The runner verifies the local shard and tokenizer SHA-256 fingerprints. For a new data preparation, generate a manifest with `python -m scripts.experiment --fingerprint` and put it in a new config. Each run logs the exact YAML and its hash in MLflow. The checkpoint records the family and resolved dimensions so evaluation rebuilds the same architecture.
 
+To share a tokenizer across dataset directories, set `data.tokenizer_dir` in the experiment YAML. Relative paths start at the data directory. The default is `tokenizer` inside that directory. For example, this emits the `data` section for a corpus under `dev-ignore/simple-wiki` using the existing 2K tokenizer in a sibling directory.
+
+```bash
+python -m scripts.experiment --data-dir dev-ignore/simple-wiki \
+  --fingerprint --tokenizer-dir ../vocab-2k/tokenizer
+```
+
+Use `architecture.params.vocab_size: 2048` with that tokenizer. The `tokenizer/tokenizer.pkl` and `tokenizer/token_bytes.pt` fingerprint keys retain their names when the files are stored elsewhere. New base checkpoints record the tokenizer's hash and verify it at load time. For standalone commands such as `scripts.base_eval`, select a shared tokenizer with `NANOCHAT_TOKENIZER_DIR`.
+
 Set `training.wall_time_seconds` to cap an experiment by elapsed time. `num_iterations` is still an upper bound. The trainer stops at an update boundary, then performs final evaluation and saves a checkpoint. `--stage eval` automatically loads the latest checkpoint for these recipes.
 
 Use `--resume-from <source-attempt>` with a new attempt tag to continue training from a checkpoint. The runner uses the latest source step by default. `--resume-from-step` selects a specific one, and `num_iterations` is the absolute update limit. Keep the same architecture, optimizer family, and data fingerprints. An AdamW continuation uses the recipe's learning rate with the checkpoint's optimizer state. The loader resumes at the next Parquet row group and rebuilds its packing buffer.
+
+The [Simple Wikipedia recipe](experiments/simple-wiki-gqa-2m-epoch1.yaml) uses single-rank, pretokenized training. Each epoch reads the target stream once and masks the final partial update. `training.save_every_seconds` controls the checkpoint interval and `training.keep_last_checkpoints` retains the newest complete model and optimizer pairs. A normal interrupt saves at an update boundary. Use the same recipe, data directory, and attempt with `--resume` to continue an interrupted epoch from the exact saved token cursor. Add `--next-epoch` at a completed epoch boundary to start another pass with the saved model and optimizer, a reset data cursor, and a fresh per-epoch learning-rate schedule.
 
 Use `architecture.params.normalization` to select `rmsnorm`, `layernorm`, or `none` for the residual stream. The dense model also accepts separate query and KV head counts and a window pattern. The CNN accepts kernel width and an `mlp_ratio` of zero to disable its MLPs. AdamW is available for both models and the original Muon/AdamW optimizer remains available for GPT. Use `evaluation.max_per_task: -1` in a new config for a full CORE run, or evaluate an existing checkpoint directly with the command below. Record the Git revision alongside the config and run IDs for reruns. Hardware and kernel differences can affect numerical results.
 

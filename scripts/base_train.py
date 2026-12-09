@@ -18,19 +18,23 @@ import json
 import time
 import math
 import argparse
+import signal
 from dataclasses import asdict
 from contextlib import contextmanager
+from pathlib import Path
 
+from filelock import FileLock
+import numpy as np
 import wandb
 import torch
 import torch.distributed as dist
 
 from nanochat.architectures import DEFAULT_ARCHITECTURE, build_model_meta
 from nanochat.model_layers import Linear
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
+from nanochat.dataloader import packed_token_batches, tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
-from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
+from nanochat.tokenizer import get_tokenizer, get_tokenizer_sha256, get_token_bytes
+from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, prune_training_checkpoints, resumable_checkpoint_steps
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
@@ -72,6 +76,7 @@ parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--resume-from-tag", type=str, default=None, help="load the resume checkpoint from a separate model tag")
+parser.add_argument("--next-epoch", action="store_true", help="start another packed pass from a completed epoch")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -79,13 +84,15 @@ parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluat
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--save-every-seconds", type=int, default=0, help="save checkpoints at elapsed-time intervals")
+parser.add_argument("--keep-last-checkpoints", type=int, default=0, help="retain this many recent checkpoints (0 = all)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 add_research_args(parser)
 parser.add_argument("--seed", type=int, default=42, help="model initialization seed")
 
 
-def train(args, device_type, tracking, experiment=None):
+def train(args, device_type, tracking, experiment=None, stop_requested=lambda: False):
     started_at = time.monotonic()
     family = experiment.family if experiment else DEFAULT_ARCHITECTURE
     optimizer_config = experiment.config["optimizer"] if experiment else {"family": "muon_adamw"}
@@ -102,6 +109,8 @@ def train(args, device_type, tracking, experiment=None):
     # Compute init and wandb logging
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    if ddp_world_size != 1 and (args.save_every_seconds or args.keep_last_checkpoints):
+        raise ValueError("Timed checkpoints and retention require one training rank")
     torch.manual_seed(args.seed)
     user_config = vars(args).copy()
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
@@ -144,6 +153,7 @@ def train(args, device_type, tracking, experiment=None):
     # -----------------------------------------------------------------------------
     # Tokenizer will be useful for evaluation and also we need the vocab size to init the model
     tokenizer = get_tokenizer()
+    tokenizer_sha256 = get_tokenizer_sha256()
     token_bytes = get_token_bytes(device=device)
     vocab_size = tokenizer.get_vocab_size()
     print0(f"Vocab size: {vocab_size:,}")
@@ -168,6 +178,9 @@ def train(args, device_type, tracking, experiment=None):
     model_params = experiment.model_params if experiment else legacy_model_params(args.depth)
     if model_params["vocab_size"] != vocab_size:
         raise ValueError(f"Configured vocabulary {model_params['vocab_size']} does not match tokenizer ({vocab_size})")
+    copy_bos = model_params.get("copy_bos_token_id")
+    if copy_bos is not None and copy_bos != tokenizer.get_bos_token_id():
+        raise ValueError("Configured copy_bos_token_id does not match the tokenizer")
     model = build_model_meta(family, model_params)
     model_config = model.config
     model_config_kwargs = asdict(model_config)
@@ -183,10 +196,15 @@ def train(args, device_type, tracking, experiment=None):
         tracking.details["checkpoint"] = output_dirname
         tracking.artifact("training-data.json", {"shards": list_parquet_files()})
     resuming = args.resume_from_step != -1
+    resuming_in_place = resuming and args.resume_from_tag == output_dirname and experiment is not None
     if resuming:
         source_dir = os.path.join(base_dir, "base_checkpoints", args.resume_from_tag or output_dirname)
+        if resuming_in_place and resumable_checkpoint_steps(source_dir)[-1:] != [args.resume_from_step]:
+            raise ValueError("In-place resume requires the latest complete checkpoint")
         print0(f"Resuming optimization from {source_dir} at step {args.resume_from_step}")
         model_data, optimizer_data, meta_data = load_checkpoint(source_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+        if meta_data.get("tokenizer_sha256", tokenizer_sha256) != tokenizer_sha256:
+            raise ValueError("The checkpoint tokenizer does not match the training tokenizer")
         if meta_data.get("architecture_family", DEFAULT_ARCHITECTURE) != family:
             raise ValueError("The checkpoint architecture does not match the training architecture")
         if meta_data.get("optimizer_family", "muon_adamw") != optimizer_family:
@@ -195,12 +213,16 @@ def train(args, device_type, tracking, experiment=None):
             source_config = type(model_config)(**meta_data["model_config"])
             if source_config != model_config:
                 raise ValueError("The checkpoint model configuration does not match the training configuration")
+            if (resuming_in_place or "packed_train" in experiment.config["data"]) and (
+                meta_data.get("experiment", {}).get("sha256") != experiment.digest
+            ):
+                raise ValueError("Resuming this run requires the exact original experiment YAML")
         if meta_data.get("mlflow_run_id"):
             tracking.details["resumed from MLflow run"] = meta_data["mlflow_run_id"]
         tracking.details["resumed from step"] = args.resume_from_step
         model.load_state_dict(model_data, strict=True, assign=True)
         del model_data # free up this memory after the copy
-    if experiment and master_process:
+    if experiment and master_process and not resuming_in_place:
         os.makedirs(checkpoint_dir, exist_ok=False)
 
     # -----------------------------------------------------------------------------
@@ -389,7 +411,39 @@ def train(args, device_type, tracking, experiment=None):
     # -----------------------------------------------------------------------------
     # Initialize the DataLoaders for train/val
     dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-    train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+    packed_path = experiment.config["data"].get("packed_train") if experiment else None
+    packed_targets = None
+    epoch_start = 0
+    prior_packed_targets = 0
+    if args.next_epoch and (packed_path is None or not resuming_in_place):
+        raise ValueError("--next-epoch requires an in-place resume of a packed epoch")
+    if packed_path is None:
+        train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+    else:
+        token_stream = np.memmap(Path(base_dir) / packed_path, dtype="<u2", mode="r")
+        packed_targets = len(token_stream) - 1
+        if packed_targets < 1 or args.num_iterations != math.ceil(packed_targets / total_batch_size):
+            raise ValueError("num_iterations must cover exactly one pass through the packed target stream")
+        if resuming:
+            epoch_start = meta_data.get("packed_epoch_start_step", 0)
+            resume_position = dataloader_resume_state_dict["packed_position"]
+            if args.next_epoch:
+                if args.resume_from_step != epoch_start + args.num_iterations or resume_position != packed_targets:
+                    raise ValueError("Another packed epoch requires a completed source epoch")
+                epoch_start = args.resume_from_step
+                resume_position = 0
+            start = (args.resume_from_step - epoch_start) * total_batch_size
+            if not 0 <= start < packed_targets or start != resume_position:
+                raise ValueError("Packed checkpoint cursor does not match its update step")
+        else:
+            start = 0
+        if epoch_start < 0 or epoch_start % args.num_iterations:
+            raise ValueError("Packed checkpoint cursor does not match its update step")
+        epoch = 1 + epoch_start // args.num_iterations
+        prior_packed_targets = (epoch - 1) * packed_targets
+        tracking.params(epoch_target_tokens=packed_targets, packed_epoch=epoch)
+        train_loader = packed_token_batches(token_stream, args.device_batch_size, args.max_seq_len,
+                                            tokenizer.get_bos_token_id(), device, start)
     build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
     x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
@@ -400,7 +454,7 @@ def train(args, device_type, tracking, experiment=None):
     assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
     if args.num_iterations > 0:
         # Override num_iterations to a specific value if given
-        num_iterations = args.num_iterations
+        num_iterations = epoch_start + args.num_iterations
         print0(f"Using user-provided number of iterations: {num_iterations:,}")
     elif args.target_flops > 0:
         # Calculate the number of iterations from the target flops (used in scaling laws analysis, e.g. runs/scaling_laws.sh)
@@ -412,7 +466,7 @@ def train(args, device_type, tracking, experiment=None):
         print0(f"Calculated number of iterations from target data:param ratio: {num_iterations:,}")
     else:
         raise ValueError("No training horizon specified")
-    total_tokens = total_batch_size * num_iterations
+    total_tokens = total_batch_size * (num_iterations - epoch_start)
     if wall_budget is None:
         print0(f"Total number of training tokens: {total_tokens:,}")
         print0(f"Tokens : Scaling params ratio: {total_tokens / num_scaling_params:.2f}")
@@ -423,15 +477,17 @@ def train(args, device_type, tracking, experiment=None):
     # Learning rate schedule (linear warmup, constant, linear warmdown)
     def get_lr_multiplier(it, elapsed):
         warmup_iters = args.warmup_steps
-        if it < warmup_iters:
-            return (it + 1) / warmup_iters
+        epoch_update = it - epoch_start
+        if epoch_update < warmup_iters:
+            start_lr_frac = args.final_lr_frac if epoch_start else 0.0
+            return start_lr_frac + (1 - start_lr_frac) * (epoch_update + 1) / warmup_iters
         if wall_budget is not None:
             warmdown_seconds = args.warmdown_ratio * wall_budget
             if not warmdown_seconds:
                 return 1.0
             progress = min(1.0, max(0.0, (wall_budget - elapsed) / warmdown_seconds))
             return progress + (1 - progress) * args.final_lr_frac
-        warmdown_iters = round(args.warmdown_ratio * num_iterations)
+        warmdown_iters = round(args.warmdown_ratio * (num_iterations - epoch_start))
         if it <= num_iterations - warmdown_iters:
             return 1.0
         else:
@@ -496,6 +552,7 @@ def train(args, device_type, tracking, experiment=None):
     # Use the same clock across ranks for the deadline and learning-rate schedule.
     clock_tensor = torch.zeros((), device=device) if wall_budget is not None and ddp_world_size > 1 else None
     ema_beta = 0.9
+    last_save_time = time.monotonic()
     # Go!
     while True:
         elapsed = time.monotonic() - started_at
@@ -504,6 +561,8 @@ def train(args, device_type, tracking, experiment=None):
             dist.broadcast(clock_tensor, src=0)
             elapsed = clock_tensor.item()
         reached_deadline = wall_budget is not None and elapsed >= wall_budget
+        stopping = stop_requested()
+        timed_save = args.save_every_seconds > 0 and time.monotonic() - last_save_time >= args.save_every_seconds
         last_step = step == num_iterations or reached_deadline
         if reached_deadline:
             print0(f"Reached training deadline after {step:,} updates ({elapsed:.2f} seconds)")
@@ -511,7 +570,7 @@ def train(args, device_type, tracking, experiment=None):
 
         # once in a while: evaluate the val bpb (all ranks participate)
         resume_baseline = experiment is not None and resuming and step == args.resume_from_step
-        if args.eval_every > 0 and (last_step or resume_baseline or step % args.eval_every == 0):
+        if not stopping and args.eval_every > 0 and (last_step or timed_save or resume_baseline or step % args.eval_every == 0):
             model.eval()
             val_loader = build_val_loader()
             eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
@@ -569,7 +628,8 @@ def train(args, device_type, tracking, experiment=None):
             model.train()
 
         # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-        if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+        periodic_save = step > 0 and (timed_save or (args.save_every > 0 and step % args.save_every == 0))
+        if step != args.resume_from_step and (last_step or stopping or periodic_save):
             save_checkpoint(
                 checkpoint_dir,
                 step,
@@ -581,6 +641,7 @@ def train(args, device_type, tracking, experiment=None):
                     "step": step,
                     "val_bpb": val_bpb, # loss at last step
                     "model_config": model_config_kwargs,
+                    "tokenizer_sha256": tokenizer_sha256,
                     "architecture_family": family,
                     "optimizer_family": optimizer_family,
                     **({"experiment": experiment.metadata} if experiment else {}),
@@ -589,6 +650,7 @@ def train(args, device_type, tracking, experiment=None):
                     "max_seq_len": args.max_seq_len,
                     "total_batch_size": total_batch_size,
                     "dataloader_state_dict": dataloader_state_dict,
+                    **({"packed_epoch_start_step": epoch_start} if packed_targets is not None else {}),
                     "loop_state": { # all loop state (other than step) so that we can resume training
                         "min_val_bpb": min_val_bpb,
                         "smooth_train_loss": smooth_train_loss,
@@ -597,8 +659,15 @@ def train(args, device_type, tracking, experiment=None):
                 },
                 rank=ddp_rank,
             )
+            if args.keep_last_checkpoints:
+                prune_training_checkpoints(checkpoint_dir, args.keep_last_checkpoints)
+            last_save_time = time.monotonic()
             tracking.details["checkpoint step"] = step
             tracking.details["validation BPB"] = val_bpb
+
+        if stopping:
+            print0(f"Stopped at update boundary {step:,}")
+            raise KeyboardInterrupt
 
         # termination conditions (TODO: possibly also add loss explosions etc.)
         if last_step:
@@ -614,14 +683,28 @@ def train(args, device_type, tracking, experiment=None):
         # evaluate the gradient
         synchronize()
         t0 = time.monotonic()
+        epoch_positions = (step - epoch_start + 1) * total_batch_size
+        partial_update = packed_targets is not None and epoch_positions > packed_targets
+        if partial_update:
+            valid_targets = packed_targets - epoch_positions + total_batch_size
+            train_loss = torch.zeros((), device=device)
         for micro_step in range(grad_accum_steps):
-            loss = model(x, y)
-            train_loss = loss.detach() # for logging
-            loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+            if partial_update:
+                loss = model(x, y, loss_reduction="sum") / valid_targets
+                train_loss += loss.detach()
+            else:
+                loss = model(x, y)
+                train_loss = loss.detach() # for logging
+                loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
             if scaler is not None:
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
+            if packed_targets is not None:
+                next_position = dataloader_state_dict["packed_position"] + tokens_per_fwdbwd
+                if next_position >= packed_targets:
+                    dataloader_state_dict = {"packed_position": packed_targets}
+                    break
             x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         # step the optimizer
         lrm = get_lr_multiplier(step, elapsed)
@@ -655,7 +738,8 @@ def train(args, device_type, tracking, experiment=None):
         # logging (CPU action only)
         smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
         debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
-        pct_done = 100 * (step / num_iterations if wall_budget is None else elapsed / wall_budget)
+        pct_done = 100 * ((step - epoch_start) / (num_iterations - epoch_start)
+                          if wall_budget is None else elapsed / wall_budget)
         tok_per_sec = int(total_batch_size / dt)
         flops_per_sec = num_flops_per_token * total_batch_size / dt
         mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
@@ -672,7 +756,10 @@ def train(args, device_type, tracking, experiment=None):
             eta_str = f" | eta: {eta_seconds/60:.1f}m"
         else:
             eta_str = ""
-        epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+        if packed_targets is None:
+            epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+        else:
+            epoch = f"{1 + epoch_start // args.num_iterations} | positions: {min(epoch_positions, packed_targets):,}/{packed_targets:,}"
         print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
         if step % 100 == 0:
             log_data = {
@@ -689,7 +776,8 @@ def train(args, device_type, tracking, experiment=None):
             wandb_run.log(log_data)
         if tracking.run_id and (step % 100 == 0 or step + 1 == num_iterations):
             metrics = dict(train_loss=debiased_smooth_loss, tokens_per_second=tok_per_sec,
-                           step_seconds=dt, tokens_seen=(step + 1) * total_batch_size,
+                           step_seconds=dt, tokens_seen=prior_packed_targets + min(epoch_positions, packed_targets)
+                           if packed_targets is not None else epoch_positions,
                            training_flops=(step + 1) * total_batch_size * num_flops_per_token,
                            training_seconds_excluding_warmup=total_training_time,
                            training_wall_seconds=time.monotonic() - started_at)
@@ -730,12 +818,31 @@ def main(argv=None, experiment=None):
     if args.core_metric_max_per_task <= 0:
         args.core_metric_max_per_task = -1
     device_type = args.device_type or autodetect_device_type()
+    stopped = False
+    handlers = {}
+
+    def request_stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
     try:
+        if args.save_every_seconds:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handlers[signum] = signal.signal(signum, request_stop)
         with tracked_run(args, "train", device_type) as tracking:
             if experiment:
                 experiment.track(tracking)
-            train(args, device_type, tracking, experiment)
+            if args.save_every_seconds or args.keep_last_checkpoints:
+                lock = Path(get_base_dir()) / f".training-{args.model_tag or f'd{args.depth}'}.lock"
+                with FileLock(lock, timeout=0):
+                    train(args, device_type, tracking, experiment, lambda: stopped)
+            else:
+                train(args, device_type, tracking, experiment)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
     finally:
+        for signum, previous in handlers.items():
+            signal.signal(signum, previous)
         compute_cleanup()
 
 

@@ -1,7 +1,19 @@
 # Research Log
 
+## 2026-12-08
+
+- **Second Simple Wikipedia epoch completed.** The [2M attention continuation](concepts/simple-wiki-factual-pretraining.md#second-epoch) finished at step 57,210 with 1.390218 held-out BPB, down from 1.452938 after the first pass. MLflow run `4160aa68a9b8454cb17e65a48ceb2f79`.
+- **Simple Wikipedia epoch completed.** The [2M attention run](concepts/simple-wiki-factual-pretraining.md#result) finished 28,605 updates and 117.16M targets in 87m 38s, with final held-out BPB 1.453. The checkpoint directory retained steps 26,299 and 28,605 only.
+- **Simple Wikipedia factual-domain run.** Prepared 239,364 training articles and started the [2M attention epoch](concepts/simple-wiki-factual-pretraining.md), with the fixed 2K tokenizer and two-checkpoint retention. MLflow run `ab3f03eef3134226b6320547fc46ddd6`.
+- **2M long-budget runs paused at the final seed.** The [first two seeds](concepts/tiny-copy-data-efficiency.md#2m-long-budget-progress) reached 2.00 monitoring BPB sooner with copying, then GQA overtook it by 22.4–25.6 MB. The Mac reported critical battery while discharging on AC. Both completed seeds have saved checkpoints. The third seed and separate scoring pass remain pending.
+- **2M short-budget replication.** The [held-out 2M comparison](concepts/tiny-copy-data-efficiency.md#2m-short-budget-replication) averaged 1.897 BPB for the copy CNN, 2.023 for the plain CNN, and 1.967 for GQA, each after 12.8 MB of text. The gain repeated in all three paired seeds.
+- **1M copy gain at 51.1 MB.** The [three-seed long-budget comparison](concepts/tiny-copy-data-efficiency.md#1m-long-budget-result) averaged 1.809 held-out BPB for the copy CNN, 1.924 for the plain CNN, and 1.840 for tuned GQA. The copy CNN first reached 2.00 monitoring BPB after 12.8 MB, versus 42.6 MB for the plain CNN and 25.6 MB for tuned GQA.
+- **1M copy gain at matched exposure.** After 4.19M packed positions, the [three-seed held-out comparison](concepts/tiny-copy-data-efficiency.md#1m-short-budget-result) averaged 1.968 BPB for the copy CNN, 2.100 for the plain CNN, and 2.063 for tuned GQA. Disabling the copy path raised BPB to 2.109. The result cleared the 2M replication threshold.
+- **Exact-match copy experiment.** The [copy hypothesis, recipe calibration, and synthetic width probe](concepts/tiny-copy-data-efficiency.md) are recorded. The MPS copy checkpoint reproduced its validation BPB after reloading. The synthetic probe found both a frozen-feature advantage from the copy path and a larger gain with nonlinear training. MLflow synthetic run `ba80cf483b2c4def9fcc345b47b26e64`.
+
 ## 2026-12-07
 
+- **Predictive dynamics research overview.** Added the [ε-machines and LLMs overview](documents/llms-epsilon-machines-research-overview.md) and linked its proposed compression experiments to the existing architecture baselines.
 - **Completion after CNN resume.** The [step-27,924 sample](concepts/moe-vs-cnn-time-budget.md#sample-after-continuation) veered from the capital-of-France prompt to California, the UK, the Amazon, and breakfast. The exact prompt, sampling settings, and output are preserved in MLflow.
 - **Ten-minute dilated CNN continuation.** The [resume test](concepts/moe-vs-cnn-time-budget.md#ten-minute-cnn-continuation) restored the step-21,175 checkpoint and reproduced 1.772810 BPB. Another 6,749 updates at a fixed learning rate of 0.0001 brought held-out loss to 1.762935. The separate final checkpoint at step 27,924 retained the continued AdamW counters. MLflow run `363ab452aad04ec2a73799fee31a5852`.
 - **30-minute sparse MoE versus dilated CNN.** The [two roughly 2M-parameter models](concepts/moe-vs-cnn-time-budget.md) reached **1.853** and **1.773 BPB**, respectively. The CNN processed 4.73 times as many tokens in the same elapsed time. The MoE reached lower loss at approximately equal token exposure in these runs. Both checkpoints, loss curves, and raw completions are recorded in MLflow.
